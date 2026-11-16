@@ -2589,11 +2589,9 @@ fn get_scale_factor(
         return scale;
     }
 
-    if let Some(scale) = get_randr_scale_factor(connection, screen_index) {
-        log::info!("Using RandR scale factor: {}", scale);
-        return scale;
-    }
-
+    // No RandR guess here: Chromium-based editors render at 1.0 when Xft.dpi is
+    // unset, and a physical-size estimate makes this window ~15% larger than
+    // theirs on the same screen. `GPUI_X11_SCALE_FACTOR=randr` still opts in.
     log::info!("Using default scale factor: 1.0");
     1.0
 }
