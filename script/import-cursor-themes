@@ -143,7 +143,8 @@ def convert(name, appearance, theme):
     # bar and placeholders, 36% for inactive tabs and line numbers.
     muted = c["statusBar.foreground"]
     faint = c["editorLineNumber.foreground"]
-    accent = c["badge.background"]
+    # Light's badge color is the chrome gray, so its accent is the button blue.
+    accent = c["badge.background"] if dark else c["button.background"]
     border = c["panel.border"]
     hover = c["list.hoverBackground"]
     selected = c["list.activeSelectionBackground"]
