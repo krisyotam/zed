@@ -17,8 +17,11 @@ use smallvec::SmallVec;
 use std::{borrow::Cow, ops::Range, sync::Arc};
 use swash::{
     scale::{Render, ScaleContext, Source, StrikeWith},
-    zeno::{Format, Vector},
+    zeno::{Angle, Format, Transform, Vector},
 };
+
+/// Slant of a synthesized italic, the same quarter-em skew browsers use.
+const SYNTHETIC_ITALIC_DEGREES: f32 = 14.0;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>);
@@ -59,6 +62,9 @@ struct LoadedFont {
     /// resolved at load time so `layout_line` shares one chain across faces.
     /// `Arc` keeps clone cheap on the per-run hot path.
     user_fallback_chain: Arc<[(FontId, SharedString)]>,
+    /// An upright face standing in for an italic one the family lacks; its
+    /// glyphs are skewed when rasterized.
+    synthetic_italic: bool,
 }
 
 impl CosmicTextSystem {
@@ -305,7 +311,34 @@ impl CosmicTextSystemState {
                 features: cosmic_features.clone(),
                 is_known_emoji_font: check_is_known_emoji_font(&postscript_name),
                 user_fallback_chain: Arc::clone(&user_fallback_chain),
+                synthetic_italic: false,
             });
+        }
+
+        // Families such as Droid Sans Mono ship no italic. Without a stand-in,
+        // italic text (comments, emphasis) silently renders upright.
+        let family_has_italic = loaded_font_ids.iter().any(|font_id| {
+            self.font_system
+                .db()
+                .face(self.loaded_fonts[font_id.0].font.id())
+                .is_some_and(|face| face.style != cosmic_text::Style::Normal)
+        });
+        if !family_has_italic {
+            for upright_id in loaded_font_ids.clone() {
+                let upright = &self.loaded_fonts[upright_id.0];
+                if upright.is_known_emoji_font {
+                    continue;
+                }
+                let synthetic = LoadedFont {
+                    font: Arc::clone(&upright.font),
+                    features: upright.features.clone(),
+                    is_known_emoji_font: false,
+                    user_fallback_chain: Arc::clone(&upright.user_fallback_chain),
+                    synthetic_italic: true,
+                };
+                loaded_font_ids.push(FontId(self.loaded_fonts.len()));
+                self.loaded_fonts.push(synthetic);
+            }
         }
 
         Ok(loaded_font_ids)
@@ -408,6 +441,13 @@ impl CosmicTextSystemState {
             renderer.format(Format::Alpha).offset(subpixel_offset);
         }
 
+        if loaded_font.synthetic_italic {
+            renderer.transform(Some(Transform::skew(
+                Angle::from_degrees(SYNTHETIC_ITALIC_DEGREES),
+                Angle::from_degrees(0.0),
+            )));
+        }
+
         let glyph_id: u16 = params.glyph_id.0.try_into()?;
         renderer
             .render(&mut scaler, glyph_id)
@@ -446,6 +486,7 @@ impl CosmicTextSystemState {
                 features: CosmicFontFeatures::new(),
                 is_known_emoji_font: check_is_known_emoji_font(&face.post_script_name),
                 user_fallback_chain: Arc::from(Vec::new()),
+                synthetic_italic: false,
             });
 
             Ok(font_id)
@@ -768,13 +809,17 @@ fn find_best_match(
     let candidate_properties = candidates
         .iter()
         .map(|font_id| {
-            let database_id = state.loaded_font(*font_id).font.id();
+            let loaded_font = state.loaded_font(*font_id);
             let face_info = state
                 .font_system
                 .db()
-                .face(database_id)
+                .face(loaded_font.font.id())
                 .context("font face not found in database")?;
-            Ok(face_info_into_properties(face_info))
+            let mut properties = face_info_into_properties(face_info);
+            if loaded_font.synthetic_italic {
+                properties.style = font_kit::properties::Style::Oblique;
+            }
+            Ok(properties)
         })
         .collect::<Result<SmallVec<[_; 4]>>>()?;
 
@@ -808,17 +853,18 @@ fn find_best_match(
     let mut best_score = u32::MAX;
 
     for (index, font_id) in candidates.iter().enumerate() {
-        let database_id = state.loaded_font(*font_id).font.id();
+        let loaded_font = state.loaded_font(*font_id);
         let face_info = state
             .font_system
             .db()
-            .face(database_id)
+            .face(loaded_font.font.id())
             .context("font face not found in database")?;
 
-        let is_italic = matches!(
-            face_info.style,
-            cosmic_text::Style::Italic | cosmic_text::Style::Oblique
-        );
+        let is_italic = loaded_font.synthetic_italic
+            || matches!(
+                face_info.style,
+                cosmic_text::Style::Italic | cosmic_text::Style::Oblique
+            );
         let style_penalty: u32 = if is_italic == target_italic { 0 } else { 1000 };
         let weight_diff = (face_info.weight.0 as i32 - target_weight as i32).unsigned_abs();
         let score = style_penalty + weight_diff;
