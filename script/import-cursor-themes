@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""Generate assets/themes/cursor/cursor.json from an installed Cursor's own themes.
+
+Usage: script/import-cursor-themes [CURSOR_THEME_DIR] [OUT_JSON]
+
+Workbench colors are read from Cursor's theme files, so a Cursor update is one
+re-run. Syntax colors are mapped by hand below because TextMate scopes and
+tree-sitter captures do not line up one to one.
+"""
+
+import json
+import sys
+from pathlib import Path
+
+THEME_DIR = Path(
+    sys.argv[1]
+    if len(sys.argv) > 1
+    else "/usr/share/cursor/resources/app/extensions/theme-cursor/themes"
+)
+OUT = Path(
+    sys.argv[2]
+    if len(sys.argv) > 2
+    else Path(__file__).resolve().parent.parent / "assets/themes/cursor/cursor.json"
+)
+
+CLEAR = "#00000000"
+
+
+def scope_color(theme, scope):
+    for rule in theme["tokenColors"]:
+        scopes = rule.get("scope") or []
+        if isinstance(scopes, str):
+            scopes = [part.strip() for part in scopes.split(",")]
+        if scope in scopes and "foreground" in rule["settings"]:
+            return rule["settings"]["foreground"]
+    raise KeyError(scope)
+
+
+def style(color, font_style=None, font_weight=None):
+    return {"color": color, "font_style": font_style, "font_weight": font_weight}
+
+
+def blend(color, background):
+    """Flatten an #RRGGBBAA color onto an opaque background."""
+    if len(color) != 9:
+        return color
+    alpha = int(color[7:9], 16) / 255
+    channels = [
+        round(int(color[i : i + 2], 16) * alpha + int(background[i : i + 2], 16) * (1 - alpha))
+        for i in (1, 3, 5)
+    ]
+    return "#" + "".join(f"{channel:02x}" for channel in channels)
+
+
+def syntax(theme, dark):
+    def s(scope):
+        return scope_color(theme, scope)
+
+    comment = s("comment")
+    plain = s("variable.c") if dark else "#141414"
+    keyword = s("keyword")
+    string = s("string")
+    function = theme["semanticTokenColors"]["function"]
+    if isinstance(function, dict):
+        function = function["foreground"]
+    type_ = s("entity.name.type")
+    property_ = s("variable.other.property")
+    number = s("constant.numeric")
+    attribute = s("entity.other.attribute-name")
+    heading = s("entity.name.section.markdown")
+    preproc = s("keyword.control.directive")
+    link = s("markup.underline.link.markdown")
+    this = s("variable.language")
+    embedded = s("punctuation.section.embedded.begin")
+    raw = s("markup.inline.raw.markdown") if dark else s("markup.inline.raw")
+    bold = s("markup.bold") if dark else plain
+    styles = {
+        "attribute": style(attribute),
+        "boolean": style(keyword),
+        "comment": style(comment, "italic"),
+        "comment.doc": style(comment, "italic"),
+        "constant": style(plain if dark else s("constant")),
+        "constructor": style(type_),
+        "embedded": style(plain),
+        "emphasis": style(keyword if dark else plain, "italic"),
+        "emphasis.strong": style(bold, None, 700),
+        "enum": style(type_),
+        "function": style(function),
+        "function.definition": style(s("entity.name.function")),
+        "hint": style(comment),
+        "keyword": style(keyword),
+        "label": style(plain),
+        "link_text": style(s("string.other.link.title.markdown")),
+        "link_uri": style(link),
+        "namespace": style(s("entity.name.namespace")),
+        "number": style(number),
+        "operator": style(s("keyword.operator")),
+        "predictive": style(comment, "italic"),
+        "preproc": style(preproc),
+        "primary": style(plain),
+        "property": style(property_),
+        "punctuation": style(plain),
+        "punctuation.bracket": style(plain),
+        "punctuation.delimiter": style(plain),
+        "punctuation.list_marker": style(plain),
+        "punctuation.markup": style(s("punctuation.definition.heading.markdown")),
+        "punctuation.special": style(embedded),
+        "selector": style(s("meta.selector")),
+        "selector.pseudo": style(plain),
+        "string": style(string),
+        "string.escape": style(s("constant.character.escape")),
+        "string.regex": style(s("string.regexp")),
+        "string.special": style(preproc),
+        "string.special.symbol": style(plain),
+        "tag": style(s("entity.name.tag.html")),
+        "text.literal": style(raw),
+        "title": style(heading, None, 700),
+        "type": style(type_),
+        "type.builtin": style(s("support.type.python")),
+        "variable": style(plain),
+        "variable.parameter": style(plain, "italic"),
+        "variable.special": style(this),
+        "variant": style(plain),
+        "diff.plus": style(s("markup.inserted.diff") if dark else s("markup.inserted")),
+        "diff.minus": style(s("markup.deleted.diff") if dark else s("markup.deleted")),
+    }
+    # The editor draws syntax colors opaque, so translucent ones are flattened here.
+    background = theme["colors"]["editor.background"]
+    for value in styles.values():
+        value["color"] = blend(value["color"], background)
+    return styles
+
+
+def convert(name, appearance, theme):
+    dark = appearance == "dark"
+    c = theme["colors"]
+    ink = c["foreground"][:7]
+
+    def a(alpha):
+        return f"{ink}{alpha}"
+
+    # Cursor has no single "muted" value: 74% for sidebars, 60% for the status
+    # bar and placeholders, 36% for inactive tabs and line numbers.
+    muted = c["statusBar.foreground"]
+    faint = c["editorLineNumber.foreground"]
+    accent = c["badge.background"]
+    border = c["panel.border"]
+    hover = c["list.hoverBackground"]
+    selected = c["list.activeSelectionBackground"]
+    added = c["editorGutter.addedBackground"]
+    deleted = c["editorGutter.deletedBackground"]
+    modified = c["editorGutter.modifiedBackground"]
+    warning = c["editorWarning.foreground"]
+    error = c["editorError.foreground"]
+
+    def ansi(key):
+        return c[f"terminal.ansi{key}"]
+
+    def status(key, color):
+        return {key: color, f"{key}.background": f"{color[:7]}1a", f"{key}.border": f"{color[:7]}33"}
+
+    colors = {
+        "border": border,
+        "border.variant": border,
+        "border.focused": c["focusBorder"],
+        "border.selected": c["focusBorder"],
+        "border.transparent": CLEAR,
+        "border.disabled": a("0A"),
+        "elevated_surface.background": c["menu.background"],
+        "surface.background": c["sideBar.background"],
+        "background": c["sideBar.background"],
+        "element.background": hover,
+        "element.hover": selected,
+        "element.active": c["editor.wordHighlightStrongBackground"],
+        "element.selected": selected,
+        "element.disabled": c["input.background"],
+        "element.selection_background": c["selection.background"],
+        "drop_target.background": c["list.dropBackground"],
+        "ghost_element.background": CLEAR,
+        "ghost_element.hover": hover,
+        "ghost_element.active": selected,
+        "ghost_element.selected": selected,
+        "ghost_element.disabled": CLEAR,
+        "text": c["foreground"],
+        "text.muted": muted,
+        "text.placeholder": faint,
+        "text.disabled": faint,
+        "text.accent": accent,
+        "icon": c["sideBar.foreground"],
+        "icon.muted": muted,
+        "icon.disabled": faint,
+        "icon.placeholder": faint,
+        "icon.accent": accent,
+        "status_bar.background": c["statusBar.background"],
+        "title_bar.background": c["titleBar.activeBackground"],
+        "title_bar.inactive_background": c["titleBar.inactiveBackground"],
+        "toolbar.background": c["breadcrumb.background"],
+        "tab_bar.background": c["editorGroupHeader.tabsBackground"],
+        "tab.inactive_background": c["tab.inactiveBackground"],
+        "tab.active_background": c["tab.activeBackground"],
+        "search.match_background": c["editor.findMatchHighlightBackground"],
+        "search.active_match_background": c["editor.findMatchBackground"],
+        "panel.background": c["sideBar.background"],
+        "panel.focused_border": None,
+        "panel.indent_guide": c["tree.inactiveIndentGuidesStroke"],
+        "panel.indent_guide_hover": c["tree.indentGuidesStroke"],
+        "panel.indent_guide_active": c["tree.indentGuidesStroke"],
+        "pane.focused_border": None,
+        "pane_group.border": c["editorGroup.border"],
+        "scrollbar.thumb.background": c["scrollbarSlider.background"],
+        "scrollbar.thumb.hover_background": c["scrollbarSlider.hoverBackground"],
+        "scrollbar.thumb.active_background": c["scrollbarSlider.activeBackground"],
+        "scrollbar.thumb.border": CLEAR,
+        "scrollbar.track.background": CLEAR,
+        "scrollbar.track.border": CLEAR,
+        "editor.foreground": c["editor.foreground"],
+        "editor.background": c["editor.background"],
+        "editor.gutter.background": c["editorGutter.background"],
+        "editor.subheader.background": c["sideBar.background"],
+        "editor.active_line.background": c["editor.lineHighlightBackground"],
+        "editor.highlighted_line.background": c["editor.lineHighlightBackground"],
+        "editor.line_number": faint,
+        "editor.active_line_number": c["editorLineNumber.activeForeground"],
+        "editor.hover_line_number": c["sideBar.foreground"],
+        "editor.invisible": c["editorWhitespace.foreground"],
+        "editor.wrap_guide": border,
+        "editor.active_wrap_guide": c["focusBorder"],
+        "editor.indent_guide": c["editorIndentGuide.background1"],
+        "editor.indent_guide_active": c["editorIndentGuide.activeBackground1"],
+        "editor.document_highlight.read_background": c["editor.wordHighlightBackground"],
+        "editor.document_highlight.write_background": c["editor.wordHighlightStrongBackground"],
+        "editor.document_highlight.bracket_background": c["editorBracketMatch.background"],
+        "terminal.background": c["terminal.background"],
+        "terminal.foreground": c["terminal.foreground"],
+        "terminal.bright_foreground": ansi("BrightWhite"),
+        "terminal.dim_foreground": muted,
+        "link_text.hover": c["textLink.activeForeground"],
+        "version_control.added": added,
+        "version_control.modified": modified,
+        "version_control.deleted": deleted,
+        "version_control.word_added": f"{added[:7]}59",
+        "version_control.word_deleted": f"{deleted[:7]}59",
+        "version_control.conflict_marker.ours": c["merge.currentContentBackground"],
+        "version_control.conflict_marker.theirs": c["merge.incomingContentBackground"],
+        **status("conflict", warning),
+        **status("created", c["gitDecoration.addedResourceForeground"]),
+        **status("deleted", c["gitDecoration.deletedResourceForeground"]),
+        **status("error", error),
+        **status("hidden", faint),
+        **status("hint", c["editorInlayHint.foreground"]),
+        **status("ignored", faint),
+        **status("info", accent),
+        **status("modified", c["gitDecoration.modifiedResourceForeground"]),
+        **status("predictive", faint),
+        **status("renamed", c["gitDecoration.untrackedResourceForeground"]),
+        **status("success", added),
+        **status("unreachable", muted),
+        **status("warning", warning),
+    }
+    colors["hint.background"] = CLEAR
+    colors["hint.border"] = CLEAR
+    colors["predictive.background"] = CLEAR
+    colors["predictive.border"] = CLEAR
+    for zed, vscode in [
+        ("black", "Black"),
+        ("red", "Red"),
+        ("green", "Green"),
+        ("yellow", "Yellow"),
+        ("blue", "Blue"),
+        ("magenta", "Magenta"),
+        ("cyan", "Cyan"),
+        ("white", "White"),
+    ]:
+        colors[f"terminal.ansi.{zed}"] = ansi(vscode)
+        colors[f"terminal.ansi.bright_{zed}"] = ansi(f"Bright{vscode}")
+        colors[f"terminal.ansi.dim_{zed}"] = f"{ansi(vscode)[:7]}99"
+
+    players = [
+        {
+            "cursor": c["editorCursor.foreground"],
+            "background": c["editorCursor.foreground"],
+            "selection": c["editor.selectionBackground"],
+        }
+    ]
+    for key in ["BrightCyan", "Magenta", "BrightYellow", "BrightGreen", "Blue", "BrightRed", "Yellow"]:
+        color = ansi(key)[:7]
+        players.append({"cursor": color, "background": color, "selection": f"{color}3d"})
+
+    # VS Code's default bracket pair colors; Cursor's themes do not override them.
+    accents = ["#ffd700", "#da70d6", "#179fff"] if dark else ["#0431fa", "#319331", "#7b3814"]
+
+    return {
+        "name": name,
+        "appearance": appearance,
+        "style": {**colors, "accents": accents, "players": players, "syntax": syntax(theme, dark)},
+    }
+
+
+def main():
+    family = {
+        "$schema": "https://zed.dev/schema/themes/v0.2.0.json",
+        "name": "Cursor",
+        "author": "Anysphere",
+        "themes": [
+            convert(name, appearance, json.loads((THEME_DIR / file).read_text()))
+            for name, appearance, file in [
+                ("Cursor Dark", "dark", "cursor-dark-color-theme.json"),
+                ("Cursor Light", "light", "cursor-light-color-theme.json"),
+            ]
+        ],
+    }
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    OUT.write_text(json.dumps(family, indent=2) + "\n")
+    print(f"wrote {OUT}")
+
+
+if __name__ == "__main__":
+    main()
