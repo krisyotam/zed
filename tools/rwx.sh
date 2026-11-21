@@ -3,7 +3,7 @@
 #   tools/rwx.sh 'cargo build -p zed --keep-going'
 #   tools/rwx.sh 'cargo test -p project_panel'
 # Packs this working tree (tracked + untracked, minus ignored), uploads it to the private
-# hetzner:zed-ci bucket, hands RWX a pre-signed link that expires in 1 hour, waits, prints
+# hetzner:sophia-rs-ci bucket (under zed/; Hetzner refused a new bucket), hands RWX a pre-signed link that expires in 1 hour, waits, prints
 # the tail of the output (compiler errors in full, progress lines dropped) and downloads
 # $DIST into out/rwx/dist/. A successful build leaves the binary at out/rwx/dist/zed.
 # The rwx wrapper refuses to start compute once the shared budget is spent.
@@ -14,7 +14,7 @@ case $tmp in /tmp*) tmp=/mnt/storage/krisyotam/tmp ;; esac
 stamp=$(date +%Y%m%d-%H%M%S)-$$
 stage=$tmp/zed-rwx-$stamp
 tarball=$tmp/zed-src-$stamp.tar.gz
-object=hetzner:zed-ci/src-$stamp.tar.gz
+object=hetzner:sophia-rs-ci/zed/src-$stamp.tar.gz
 mkdir -p "$stage/zed" "$top/out/rwx"
 trap 'rm -rf "$stage" "$tarball"; rclone deletefile "$object" 2>/dev/null || true' EXIT
 (cd "$top" && git ls-files -co --exclude-standard -z | grep -zv '^out/' | xargs -0 cp --parents -t "$stage/zed" 2>/dev/null) || true

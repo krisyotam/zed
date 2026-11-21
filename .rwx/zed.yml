@@ -1,5 +1,5 @@
 # The fork on RWX (Kris, 2026-11-16: builds leave moirai; shared budget wrapper).
-# Started by tools/rwx.sh, which uploads the working tree to the private hetzner:zed-ci
+# Started by tools/rwx.sh, which uploads the working tree to the private hetzner:sophia-rs-ci
 # bucket and passes a pre-signed link that expires within the hour.
 #   init.source-url  pre-signed tarball URL
 #   init.command     shell command run at the repo root, e.g. "cargo build -p zed --keep-going"
