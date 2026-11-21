@@ -1000,7 +1000,7 @@
     // Whether to show file icons in the git panel.
     //
     // Default: false
-    "file_icons": false,
+    "file_icons": true,
     // Whether to show folder icons or chevrons for directories in the git panel.
     //
     // Default: true
@@ -1016,7 +1016,7 @@
     // How to group entries in the git panel.
     //
     // Default: status
-    "group_by": "status",
+    "group_by": "staging",
     // Whether to collapse untracked files in the diff panel.
     //
     // Default: false
@@ -1043,7 +1043,7 @@
     // Whether to show the addition/deletion change count next to each file in the Git panel.
     //
     // Default: true
-    "diff_stats": true,
+    "diff_stats": false,
     // Maximum length of the commit message title before a warning is shown.
     // Set to 0 to disable.
     //
