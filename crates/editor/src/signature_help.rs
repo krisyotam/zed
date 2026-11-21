@@ -17,8 +17,8 @@ use theme_settings::ThemeSettings;
 use ui::{
     ActiveTheme, AnyElement, ButtonCommon, ButtonStyle, Clickable, FluentBuilder, IconButton,
     IconButtonShape, IconName, IconSize, InteractiveElement, IntoElement, Label, LabelCommon,
-    LabelSize, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, StyledExt,
-    WithScrollbar, div, relative,
+    LabelSize, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
+    WithScrollbar, div, px, relative,
 };
 
 // Language-specific settings may define quotes as "brackets", so filter them out separately.
@@ -383,9 +383,11 @@ impl SignatureHelpPopover {
         };
 
         let editor = cx.weak_entity();
+        let section_line = ui::hover_card_border(cx);
         let main_content = div()
             .occlude()
-            .p_2()
+            .px(px(8.))
+            .py(px(4.))
             .child(
                 div()
                     .id("signature_help_container")
@@ -402,7 +404,7 @@ impl SignatureHelpPopover {
                     .when_some(
                         signature.parameter_documentation.clone(),
                         |this, param_doc| {
-                            this.child(div().h_px().bg(cx.theme().colors().border_variant).my_1())
+                            this.child(div().h_px().bg(section_line).my(px(4.)))
                                 .child(
                                     MarkdownElement::new(
                                         param_doc,
@@ -432,7 +434,7 @@ impl SignatureHelpPopover {
                         },
                     )
                     .when_some(signature.documentation.clone(), |this, description| {
-                        this.child(div().h_px().bg(cx.theme().colors().border_variant).my_1())
+                        this.child(div().h_px().bg(section_line).my(px(4.)))
                             .child(
                                 MarkdownElement::new(description, hover_markdown_style(window, cx))
                                     .code_block_renderer(markdown::CodeBlockRenderer::Default {
@@ -505,8 +507,7 @@ impl SignatureHelpPopover {
         } else {
             None
         };
-        div()
-            .elevation_2(cx)
+        ui::hover_card_surface(div(), cx)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_move(|_, _, cx| cx.stop_propagation())
             .flex()
@@ -514,7 +515,7 @@ impl SignatureHelpPopover {
             .when_some(controls, |this, controls| {
                 this.children(vec![
                     div().flex().items_end().child(controls),
-                    div().w_px().bg(cx.theme().colors().border_variant),
+                    div().w_px().bg(section_line),
                 ])
             })
             .child(main_content)

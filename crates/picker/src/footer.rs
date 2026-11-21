@@ -1,15 +1,10 @@
 use std::rc::Rc;
 
 use gpui::{Action, FocusHandle, Focusable};
-use ui::{ContextMenu, Divider, FluentBuilder, KeyBinding, PopoverMenu, Tooltip, prelude::*};
+use ui::{ContextMenu, PopoverMenu, prelude::*};
 
 use crate::Picker;
 use crate::PickerDelegate;
-use crate::SetPreviewBelow;
-use crate::SetPreviewRight;
-use crate::ToggleActionsMenu;
-use crate::TogglePreview;
-use crate::preview;
 
 /// Line in the Actions menu on the default footer.
 pub enum PickerAction {
@@ -92,6 +87,10 @@ impl<D: PickerDelegate> Picker<D> {
         self.render_default_footer(window, cx)
     }
 
+    /// Cursor's quick input has no footer, so the default one draws nothing.
+    /// The preview stays on its key bindings (handled by the picker's actions)
+    /// and the actions menu keeps an invisible anchor at the picker's bottom
+    /// right corner, where `ToggleActionsMenu` opens it.
     fn render_default_footer(
         &self,
         window: &mut Window,
@@ -99,112 +98,29 @@ impl<D: PickerDelegate> Picker<D> {
     ) -> Option<AnyElement> {
         let actions = self.delegate.actions_menu(window, cx);
 
-        if self.preview.is_none() && actions.is_empty() {
+        if actions.is_empty() {
             return None;
         }
 
         let focus_handle = self.focus_handle(cx);
 
         Some(
-            h_flex()
-                .w_full()
-                .p_1p5()
-                .justify_between()
-                .border_t_1()
-                .border_color(cx.theme().colors().border_variant)
-                .when(self.preview.is_some(), |this| {
-                    this.child(self.render_preview_controls(window, cx))
-                })
-                .when(!actions.is_empty(), |this| {
-                    this.child(self.render_actions_button(actions.into(), focus_handle, window, cx))
-                })
+            div()
+                .absolute()
+                .right_0()
+                .bottom_0()
+                .child(self.render_actions_menu(actions.into(), focus_handle))
                 .into_any_element(),
         )
     }
 
-    fn render_preview_controls(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let focus_handle = self.focus_handle(cx);
-        let right_focus_handle = focus_handle.clone();
-        let below_focus_handle = focus_handle.clone();
-        let current = self.preview_layout().unwrap_or(preview::Layout::Hidden);
-        let preview_visible = current != preview::Layout::Hidden;
-
-        let diff_split = if self.is_auto_vertical(window) {
-            IconName::DiffSplitAuto
-        } else {
-            IconName::DiffSplit
-        };
-
-        h_flex()
-            .child(
-                Button::new("picker-preview-toggle", "Preview")
-                    .when(preview_visible, |this| this.color(Color::Accent))
-                    .key_binding(
-                        KeyBinding::for_action_in(&TogglePreview, &focus_handle, cx)
-                            .size(rems_from_px(12.)),
-                    )
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.toggle_preview_visible(window, cx)),
-                    ),
-            )
-            .when(preview_visible, |this| {
-                this.child(Divider::vertical().mx_1())
-                    .child(
-                        IconButton::new("picker-preview-below", IconName::DiffUnified)
-                            .icon_size(IconSize::Small)
-                            .toggle_state(current == preview::Layout::Below)
-                            .tooltip(move |_window, cx| {
-                                Tooltip::for_action_in(
-                                    "Preview Below",
-                                    &SetPreviewBelow,
-                                    &below_focus_handle,
-                                    cx,
-                                )
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_preview_layout(preview::Layout::Below, window, cx)
-                            })),
-                    )
-                    .child(
-                        IconButton::new("picker-preview-right", diff_split)
-                            .icon_size(IconSize::Small)
-                            .toggle_state(current == preview::Layout::Right)
-                            .tooltip(move |_window, cx| {
-                                Tooltip::for_action_in(
-                                    "Preview to the Right",
-                                    &SetPreviewRight,
-                                    &right_focus_handle,
-                                    cx,
-                                )
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_preview_layout(preview::Layout::Right, window, cx)
-                            })),
-                    )
-            })
-    }
-
-    fn render_actions_button(
+    fn render_actions_menu(
         &self,
         actions: Rc<[crate::footer::PickerAction]>,
-        focus_handle: gpui::FocusHandle,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
+        focus_handle: FocusHandle,
     ) -> impl IntoElement {
         PopoverMenu::new("picker-actions-menu")
             .with_handle(self.actions_menu_handle.clone())
-            .trigger(
-                Button::new("picker-actions-trigger", "Actions…")
-                    .key_binding(
-                        KeyBinding::for_action_in(&ToggleActionsMenu, &focus_handle, cx)
-                            .size(rems_from_px(12.)),
-                    )
-                    .selected_style(ui::ButtonStyle::Tinted(ui::TintColor::Accent)),
-            )
             .menu(move |window, cx| {
                 let actions = Rc::clone(&actions);
                 let focus_handle = focus_handle.clone();
@@ -216,11 +132,10 @@ impl<D: PickerDelegate> Picker<D> {
                     menu
                 }))
             })
-            .attach(gpui::Anchor::TopRight)
-            .anchor(gpui::Anchor::BottomRight)
+            .anchor(gpui::Anchor::TopRight)
             .offset(gpui::Point {
                 x: px(0.0),
-                y: px(-2.0),
+                y: px(4.0),
             })
     }
 }

@@ -2,7 +2,7 @@ mod persistence;
 
 use std::{
     cmp::{self, Reverse},
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
     time::Duration,
 };
@@ -23,7 +23,7 @@ use picker::Direction;
 use picker::{Picker, PickerDelegate};
 use postage::{sink::Sink, stream::Stream};
 use settings::Settings;
-use ui::{HighlightedLabel, KeyBinding, ListItem, ListItemSpacing, prelude::*};
+use ui::{Chrome, HighlightedLabel, KeyBinding, ListItem, ListItemSpacing, Tooltip, prelude::*};
 use util::ResultExt;
 use workspace::{ModalView, Workspace, WorkspaceSettings};
 use zed_actions::{OpenZedUrl, command_palette::Toggle};
@@ -180,6 +180,9 @@ pub struct CommandPaletteDelegate {
         postage::dispatch::Receiver<(Vec<Command>, Vec<StringMatch>, CommandInterceptResult)>,
     )>,
     query_history: QueryHistory,
+    /// Names of the commands run from the palette before, which an empty
+    /// query lists first under a "recently used" label.
+    recently_used_commands: HashSet<String>,
 }
 
 struct Command {
@@ -299,7 +302,24 @@ impl CommandPaletteDelegate {
             latest_query: String::new(),
             updating_matches: None,
             query_history: Default::default(),
+            recently_used_commands: HashSet::default(),
         }
+    }
+
+    fn is_recently_used(&self, match_index: usize) -> bool {
+        self.matches
+            .get(match_index)
+            .and_then(|string_match| self.commands.get(string_match.candidate_id))
+            .is_some_and(|command| self.recently_used_commands.contains(&command.name))
+    }
+
+    /// Index of the first match that was not run before, when an empty query
+    /// lists the recently used commands above the others.
+    fn first_other_command_index(&self) -> Option<usize> {
+        if !self.latest_query.is_empty() || !self.is_recently_used(0) {
+            return None;
+        }
+        (1..self.matches.len()).find(|&index| !self.is_recently_used(index))
     }
 
     fn matches_updated(
@@ -468,9 +488,11 @@ impl PickerDelegate for CommandPaletteDelegate {
         let query_str = query.as_str();
         let is_zed_link = parse_zed_link(query_str, cx).is_some();
 
+        let hit_counts = self.hit_counts(cx);
+        self.recently_used_commands = hit_counts.keys().cloned().collect();
+
         let task = cx.background_spawn({
             let mut commands = self.all_commands.clone();
-            let hit_counts = self.hit_counts(cx);
             let executor = cx.background_executor().clone();
             let query = normalize_action_query(query_str);
             let query_for_link = query_str.to_string();
@@ -622,15 +644,50 @@ impl PickerDelegate for CommandPaletteDelegate {
         window.dispatch_action(action, cx);
     }
 
+    fn separators_after_indices(&self) -> Vec<usize> {
+        self.first_other_command_index()
+            .map(|index| vec![index - 1])
+            .unwrap_or_default()
+    }
+
     fn render_match(
         &self,
         ix: usize,
         selected: bool,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
         let matching_command = self.matches.get(ix)?;
         let command = self.commands.get(matching_command.candidate_id)?;
+
+        // Cursor labels the groups of an empty query at their first row.
+        let group_label = if ix == 0 && self.first_other_command_index().is_some() {
+            Some("recently used")
+        } else if self.first_other_command_index() == Some(ix) {
+            Some("other commands")
+        } else {
+            None
+        };
+
+        let key_binding =
+            KeyBinding::for_action_in(&*command.action, &self.previous_focus_handle, cx).caps();
+
+        // The selected row carries the control that edits its key binding,
+        // where Cursor draws its gear.
+        let configure_key_binding = selected.then(|| {
+            let tooltip_label = if key_binding.has_binding(window) {
+                "Change Keybinding…"
+            } else {
+                "Add Keybinding…"
+            };
+            IconButton::new("configure-key-binding", IconName::Settings)
+                .icon_size(IconSize::Small)
+                .tooltip(Tooltip::text(tooltip_label))
+                .on_click(|_, window, cx| {
+                    cx.stop_propagation();
+                    window.dispatch_action(menu::SecondaryConfirm.boxed_clone(), cx);
+                })
+        });
 
         Some(
             ListItem::new(ix)
@@ -640,71 +697,25 @@ impl PickerDelegate for CommandPaletteDelegate {
                 .child(
                     h_flex()
                         .w_full()
-                        .py_px()
-                        .justify_between()
-                        .child(HighlightedLabel::new(
-                            command.name.clone(),
-                            matching_command.positions.clone(),
-                        ))
-                        .child(KeyBinding::for_action_in(
-                            &*command.action,
-                            &self.previous_focus_handle,
-                            cx,
-                        )),
-                ),
-        )
-    }
-
-    fn render_footer(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Picker<Self>>,
-    ) -> Option<AnyElement> {
-        let selected_command = self.selected_command()?;
-        let keybind =
-            KeyBinding::for_action_in(&*selected_command.action, &self.previous_focus_handle, cx);
-
-        let focus_handle = &self.previous_focus_handle;
-        let keybinding_buttons = if keybind.has_binding(window) {
-            Button::new("change", "Change Keybinding…")
-                .key_binding(
-                    KeyBinding::for_action_in(&menu::SecondaryConfirm, focus_handle, cx)
-                        .map(|kb| kb.size(rems_from_px(12.))),
-                )
-                .on_click(move |_, window, cx| {
-                    window.dispatch_action(menu::SecondaryConfirm.boxed_clone(), cx);
-                })
-        } else {
-            Button::new("add", "Add Keybinding…")
-                .key_binding(
-                    KeyBinding::for_action_in(&menu::SecondaryConfirm, focus_handle, cx)
-                        .map(|kb| kb.size(rems_from_px(12.))),
-                )
-                .on_click(move |_, window, cx| {
-                    window.dispatch_action(menu::SecondaryConfirm.boxed_clone(), cx);
-                })
-        };
-
-        Some(
-            h_flex()
-                .w_full()
-                .p_1p5()
-                .gap_1()
-                .justify_end()
-                .border_t_1()
-                .border_color(cx.theme().colors().border_variant)
-                .child(keybinding_buttons)
-                .child(
-                    Button::new("run-action", "Run")
-                        .key_binding(
-                            KeyBinding::for_action_in(&menu::Confirm, &focus_handle, cx)
-                                .map(|kb| kb.size(rems_from_px(12.))),
+                        .gap_1()
+                        .child(
+                            div().flex_1().min_w_0().child(HighlightedLabel::new(
+                                command.name.clone(),
+                                matching_command.positions.clone(),
+                            )),
                         )
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(menu::Confirm.boxed_clone(), cx)
-                        }),
-                )
-                .into_any(),
+                        .child(key_binding)
+                        .when_some(group_label, |this, group_label| {
+                            this.child(
+                                div()
+                                    .flex_none()
+                                    .text_size(Chrome::STATUS_TEXT_SIZE)
+                                    .text_color(cx.theme().colors().text_muted)
+                                    .child(group_label),
+                            )
+                        })
+                        .children(configure_key_binding),
+                ),
         )
     }
 }

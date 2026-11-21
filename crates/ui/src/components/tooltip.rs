@@ -2,8 +2,11 @@ use std::borrow::Borrow;
 use std::rc::Rc;
 
 use crate::prelude::*;
-use crate::{Color, KeyBinding, Label, LabelSize, StyledExt, h_flex, v_flex};
+use crate::{Color, KeyBinding, Label, LabelSize, h_flex, tooltip_surface, v_flex};
 use gpui::{Action, AnyElement, AnyView, AppContext, FocusHandle, IntoElement, Render};
+
+/// Cursor draws tooltip text at 12px.
+const TOOLTIP_TEXT_SIZE: Pixels = px(12.);
 
 #[derive(RegisterComponent)]
 pub struct Tooltip {
@@ -196,10 +199,10 @@ impl Render for Tooltip {
         tooltip_container(cx, |el, _| {
             el.child(
                 h_flex()
-                    .gap_4()
+                    .gap_1p5()
                     .child(div().max_w_72().child(self.title.clone()))
                     .when_some(self.key_binding.clone(), |this, key_binding| {
-                        this.justify_between().child(key_binding)
+                        this.child(key_binding.size(TOOLTIP_TEXT_SIZE))
                     }),
             )
             .when_some(self.meta.clone(), |this, meta| {
@@ -222,13 +225,12 @@ where
 
     // padding to avoid tooltip appearing right below the mouse cursor
     div().pl_2().pt_2p5().child(
-        v_flex()
-            .elevation_2(app)
+        tooltip_surface(v_flex(), app)
             .font(ui_font)
-            .text_ui(app)
+            .text_size(TOOLTIP_TEXT_SIZE)
             .text_color(app.theme().colors().text)
-            .py_1()
-            .px_2()
+            .py(px(3.))
+            .px(px(8.))
             .map(|el| f(el, cx)),
     )
 }

@@ -1,5 +1,5 @@
 use crate::prelude::*;
-use crate::v_flex;
+use crate::{menu_surface, v_flex};
 use gpui::{
     AnyElement, App, Element, IntoElement, ParentElement, Pixels, RenderOnce, Styled, Window, div,
 };
@@ -47,15 +47,13 @@ impl RenderOnce for Popover {
             .flex()
             .gap_1()
             .child(
-                v_flex()
-                    .elevation_2(cx)
+                menu_surface(v_flex(), cx)
                     .py(POPOVER_Y_PADDING / 2.)
                     .child(div().children(self.children)),
             )
             .when_some(self.aside, |this, aside| {
                 this.child(
-                    v_flex()
-                        .elevation_2(cx)
+                    menu_surface(v_flex(), cx)
                         .bg(cx.theme().colors().surface_background)
                         .px_1()
                         .child(aside),

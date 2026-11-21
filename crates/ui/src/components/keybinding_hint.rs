@@ -1,6 +1,6 @@
 use crate::KeyBinding;
 use crate::prelude::*;
-use gpui::{AnyElement, App, BoxShadow, FontStyle, Hsla, IntoElement, Window};
+use gpui::{AnyElement, App, FontStyle, Hsla, IntoElement, Window};
 use theme::Appearance;
 
 /// Represents a hint for a keybinding, optionally with a prefix and suffix.
@@ -209,15 +209,14 @@ impl RenderOnce for KeybindingHint {
         let colors = cx.theme().colors();
         let is_light = cx.theme().appearance() == Appearance::Light;
 
-        let border_color =
-            self.background_color
-                .blend(colors.text.alpha(if is_light { 0.08 } else { 0.16 }));
+        // A neutral key cap with a darker bottom edge, as in Cursor.
+        let bottom_edge = if is_light {
+            colors.text.alpha(0.14)
+        } else {
+            gpui::hsla(0., 0., 0., 0.4)
+        };
 
-        let bg_color = self
-            .background_color
-            .blend(colors.text_accent.alpha(if is_light { 0.05 } else { 0.1 }));
-
-        let shadow_color = colors.text.alpha(if is_light { 0.04 } else { 0.08 });
+        let bg_color = self.background_color.blend(colors.text.alpha(0.10));
 
         let size = self
             .size
@@ -236,13 +235,12 @@ impl RenderOnce for KeybindingHint {
             .children(self.prefix)
             .child(
                 h_flex()
-                    .rounded_sm()
-                    .px_0p5()
+                    .rounded(px(3.))
+                    .px(px(3.))
                     .mr_0p5()
-                    .border_1()
-                    .border_color(border_color)
+                    .border_b_1()
+                    .border_color(bottom_edge)
                     .bg(bg_color)
-                    .shadow(vec![BoxShadow::new(px(0.), px(1.), shadow_color)])
                     .child(self.keybinding.size(rems_from_px(kb_size))),
             )
             .children(self.suffix)

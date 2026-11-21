@@ -327,7 +327,8 @@ impl FileFinder {
 
     pub fn modal_max_width(width_setting: FileFinderWidth, window: &mut Window) -> Pixels {
         let window_width = window.viewport_size().width;
-        let small_width = rems(34.).to_pixels(window.rem_size());
+        // The default ("small") width is that of Cursor's quick input.
+        let small_width = px(820.);
 
         match width_setting {
             FileFinderWidth::Small => small_width,
@@ -1411,7 +1412,9 @@ impl FileFinderDelegate {
         (
             HighlightedLabel::new(file_name, file_name_positions),
             HighlightedLabel::new(full_path, full_path_positions)
-                .size(LabelSize::Small)
+                .size(LabelSize::Custom(rems(
+                    ui::Chrome::STATUS_TEXT_SIZE / window.rem_size(),
+                )))
                 .color(Color::Muted),
         )
     }
@@ -2139,7 +2142,17 @@ impl FileFinderDelegate {
                 let abs_path = path_match.abs_path(&self.project, cx)?;
                 let file_name = abs_path.file_name()?;
                 let icon = FileIcons::get_icon(file_name.as_ref(), cx)?;
-                Some(Icon::from_path(icon).color(Color::Muted))
+                // Each file icon in its own color, as in Cursor's quick open.
+                let color = theme::file_icon_color(&icon, cx.theme().appearance())
+                    .map(Color::Custom)
+                    .unwrap_or(Color::Muted);
+                Some(
+                    Icon::from_path(icon)
+                        .size(IconSize::Custom(rems(
+                            ui::Chrome::ICON_SIZE / window.rem_size(),
+                        )))
+                        .color(color),
+                )
             }),
         };
 
@@ -2165,21 +2178,25 @@ impl FileFinderDelegate {
             (None, icon) => icon.map(IntoElement::into_any_element),
         };
 
-        let end_slot: Option<AnyElement> = match path_match {
-            Match::History { .. } => Some(
-                Icon::new(IconName::HistoryRerun)
-                    .color(Color::Muted)
-                    .size(IconSize::Small)
-                    .into_any_element(),
-            ),
-            Match::Search(_) | Match::Channel { .. } => Some(
-                div()
-                    .flex_none()
-                    .size(IconSize::Small.rems())
-                    .into_any_element(),
-            ),
-            Match::CreateNew(_) => None,
+        // Cursor labels the recently opened files and the search results at
+        // the first row of each group.
+        let group_label = match path_match {
+            Match::History { .. } if ix == 0 => Some("recently opened"),
+            Match::Search(_)
+                if ix > 0 && matches!(self.matches.get(ix - 1), Some(Match::History { .. })) =>
+            {
+                Some("file results")
+            }
+            _ => None,
         };
+        let end_slot: Option<AnyElement> = group_label.map(|group_label| {
+            div()
+                .flex_none()
+                .text_size(ui::Chrome::STATUS_TEXT_SIZE)
+                .text_color(cx.theme().colors().text_muted)
+                .child(group_label)
+                .into_any_element()
+        });
 
         Some(
             ListItem::new(ix)

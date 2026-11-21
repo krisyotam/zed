@@ -1,7 +1,7 @@
 use crate::scroll::ScrollAmount;
 use fuzzy::{StringMatch, StringMatchCandidate};
 use gpui::{
-    AnyElement, Entity, Focusable, FontWeight, HighlightStyle, ListSizingBehavior, ScrollHandle,
+    AnyElement, Entity, Focusable, HighlightStyle, ListSizingBehavior, ScrollHandle,
     ScrollStrategy, SharedString, Size, StrikethroughStyle, StyledText, Task, TaskExt,
     UniformListScrollHandle, div, px, uniform_list,
 };
@@ -50,7 +50,11 @@ pub const MENU_ASIDE_X_PADDING: Pixels = px(16.);
 pub const MENU_ASIDE_MIN_WIDTH: Pixels = px(260.);
 pub const MENU_ASIDE_MAX_WIDTH: Pixels = px(500.);
 pub const COMPLETION_MENU_MIN_WIDTH: Pixels = px(280.);
-pub const COMPLETION_MENU_MAX_WIDTH: Pixels = px(540.);
+/// Cursor's suggest widget is at most 430px wide.
+pub const COMPLETION_MENU_MAX_WIDTH: Pixels = px(430.);
+/// Height of a completion row: one line of editor text.
+const COMPLETION_ROW_HEIGHT: Pixels = px(19.);
+const COMPLETION_ICON_SIZE: Pixels = px(16.);
 pub const CODE_ACTION_MENU_MIN_WIDTH: Pixels = px(220.);
 pub const CODE_ACTION_MENU_MAX_WIDTH: Pixels = px(540.);
 
@@ -929,7 +933,7 @@ impl CompletionsMenu {
         let list = uniform_list(
             "completions",
             self.entries.borrow().len(),
-            cx.processor(move |_editor, range: Range<usize>, _window, cx| {
+            cx.processor(move |_editor, range: Range<usize>, window, cx| {
                 last_rendered_range.borrow_mut().replace(range.clone());
                 let start_ix = range.start;
                 let completions_guard = completions.borrow_mut();
@@ -962,12 +966,23 @@ impl CompletionsMenu {
                         };
 
                         let filter_start = completion.label.filter_range.start;
+                        let is_selected = item_ix == selected_item;
 
+                        // Matched characters take the accent color over any
+                        // syntax color, as in Cursor's suggest widget.
+                        let match_color = cx.theme().colors().text_accent;
+                        let match_ranges = mat
+                            .ranges()
+                            .map(|range| filter_start + range.start..filter_start + range.end)
+                            .collect::<Vec<_>>();
                         let highlights = gpui::combine_highlights(
-                            mat.ranges().map(|range| {
+                            match_ranges.iter().map(|range| {
                                 (
-                                    filter_start + range.start..filter_start + range.end,
-                                    FontWeight::BOLD.into(),
+                                    range.clone(),
+                                    HighlightStyle {
+                                        color: Some(match_color),
+                                        ..Default::default()
+                                    },
                                 )
                             }),
                             styled_runs_for_code_label(
@@ -1002,7 +1017,15 @@ impl CompletionsMenu {
 
                                 (range, highlight)
                             }),
-                        );
+                        )
+                        .map(|(range, mut highlight)| {
+                            if match_ranges.iter().any(|match_range| {
+                                match_range.start <= range.start && range.end <= match_range.end
+                            }) {
+                                highlight.color = Some(match_color);
+                            }
+                            (range, highlight)
+                        });
 
                         let highlights: Vec<_> = highlights.collect();
 
@@ -1038,14 +1061,16 @@ impl CompletionsMenu {
                                 single_line: text,
                                 ..
                             }) => {
-                                if text.trim().is_empty() {
+                                // Cursor shows the detail of the selected row only.
+                                if text.trim().is_empty() || !is_selected {
                                     None
                                 } else {
                                     Some(
-                                        Label::new(text.trim().to_string())
+                                        div()
                                             .ml_4()
-                                            .size(LabelSize::Small)
-                                            .color(Color::Muted),
+                                            .truncate()
+                                            .text_color(cx.theme().colors().text_muted)
+                                            .child(text.trim().to_string()),
                                     )
                                 }
                             }
@@ -1084,6 +1109,10 @@ impl CompletionsMenu {
                             )),
                         };
 
+                        let kind_icon_slot = completion.kind().and_then(|kind| {
+                            render_completion_kind_icon(kind, is_selected, &style, window, cx)
+                        });
+
                         let start_slot = match (kind_letter_slot, icon_or_color_slot) {
                             (Some(letter), Some(icon_or_color)) => Some(
                                 h_flex()
@@ -1093,57 +1122,69 @@ impl CompletionsMenu {
                                     .into_any_element(),
                             ),
                             (Some(letter), None) => Some(letter),
-                            (None, slot) => slot,
+                            (None, slot) => slot.or(kind_icon_slot),
                         };
 
-                        div()
+                        let selected_background = ui::Chrome::selected_background(cx);
+                        let hover_background = ui::Chrome::hover_background(cx);
+
+                        // A full-width row of editor text, as in Cursor's
+                        // suggest widget.
+                        h_flex()
+                            .id(("completion", mat.candidate_id))
                             .min_w(COMPLETION_MENU_MIN_WIDTH)
                             .max_w(COMPLETION_MENU_MAX_WIDTH)
+                            .w_full()
+                            .h(COMPLETION_ROW_HEIGHT)
+                            .pl(px(2.))
+                            .pr(px(8.))
+                            .gap(px(3.))
+                            .overflow_hidden()
+                            .font(style.text.font())
+                            .text_size(style.text.font_size)
+                            .line_height(COMPLETION_ROW_HEIGHT)
+                            .cursor_pointer()
+                            .map(|this| {
+                                if is_selected {
+                                    this.bg(selected_background)
+                                } else {
+                                    this.hover(|row_style| row_style.bg(hover_background))
+                                }
+                            })
+                            .on_click(cx.listener(move |editor, _event, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(task) = editor.confirm_completion(
+                                    &ConfirmCompletion {
+                                        item_ix: Some(item_ix),
+                                    },
+                                    window,
+                                    cx,
+                                ) {
+                                    task.detach_and_log_err(cx)
+                                }
+                            }))
                             .child(
-                                ListItem::new(mat.candidate_id)
-                                    .inset(true)
-                                    .toggle_state(item_ix == selected_item)
-                                    .on_click(cx.listener(move |editor, _event, window, cx| {
-                                        cx.stop_propagation();
-                                        if let Some(task) = editor.confirm_completion(
-                                            &ConfirmCompletion {
-                                                item_ix: Some(item_ix),
-                                            },
-                                            window,
-                                            cx,
-                                        ) {
-                                            task.detach_and_log_err(cx)
-                                        }
-                                    }))
-                                    .start_slot::<AnyElement>(start_slot)
-                                    .child(
-                                        h_flex()
-                                            .min_w_0()
-                                            .flex_grow_1()
-                                            .when(left_aligned_suffix, |this| this.justify_start())
-                                            .when(right_aligned_suffix, |this| {
-                                                this.justify_between()
-                                            })
-                                            .child(
-                                                div()
-                                                    .flex_none()
-                                                    .whitespace_nowrap()
-                                                    .child(main_label),
-                                            )
-                                            .when_some(suffix_label, |this, suffix| {
-                                                this.child(div().truncate().child(suffix))
-                                            }),
-                                    )
-                                    .when_some(documentation_label, |this, doc| {
-                                        this.child(
-                                            div()
-                                                .flex_shrink(1.0)
-                                                .ml_auto()
-                                                .min_w_0()
-                                                .child(doc.truncate()),
-                                        )
+                                h_flex()
+                                    .flex_none()
+                                    .min_w(COMPLETION_ICON_SIZE)
+                                    .h_full()
+                                    .justify_center()
+                                    .children(start_slot),
+                            )
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .flex_grow_1()
+                                    .when(left_aligned_suffix, |this| this.justify_start())
+                                    .when(right_aligned_suffix, |this| this.justify_between())
+                                    .child(div().flex_none().whitespace_nowrap().child(main_label))
+                                    .when_some(suffix_label, |this, suffix| {
+                                        this.child(div().truncate().child(suffix))
                                     }),
                             )
+                            .when_some(documentation_label, |this, doc| {
+                                this.child(div().flex_shrink(1.0).min_w_0().child(doc))
+                            })
                             .into_any_element()
                     })
                     .collect()
@@ -1157,11 +1198,19 @@ impl CompletionsMenu {
             if self.display_options.dynamic_width {
                 this.with_width_from_item(widest_completion_ix)
             } else {
-                this.w(rems(34.))
+                this.w(COMPLETION_MENU_MAX_WIDTH)
             }
         });
 
-        Popover::new()
+        // Cursor's suggest widget: a hairline border, a 3px radius and no
+        // padding around the rows.
+        div()
+            .bg(cx.theme().colors().elevated_surface_background)
+            .border_1()
+            .border_color(ui::Chrome::divider(cx))
+            .rounded(ui::EDITOR_WIDGET_RADIUS)
+            .shadow(ui::ElevationIndex::ElevatedSurface.shadow(cx))
+            .overflow_hidden()
             .child(
                 div().child(list).custom_scrollbars(
                     Scrollbars::for_settings::<CompletionMenuScrollBarSetting>()
@@ -1233,11 +1282,12 @@ impl CompletionsMenu {
         };
 
         Some(
-            Popover::new()
+            ui::hover_card_surface(div(), cx)
                 .child(
                     multiline_docs
                         .id("multiline_docs")
-                        .px(MENU_ASIDE_X_PADDING / 2.)
+                        .px(px(8.))
+                        .py(px(4.))
                         .max_w(max_size.width)
                         .max_h(max_size.height)
                         .overflow_y_scroll()
@@ -1587,6 +1637,47 @@ fn render_completion_kind_letter(
         .child(letter)
         .when_some(color, |element, color| element.text_color(color))
         .into_any_element()
+}
+
+/// The kind icon at the start of a completion row, for the kinds whose
+/// Codicon exists among the interface icons (the cube of functions and
+/// methods). Other kinds leave the icon column empty.
+fn render_completion_kind_icon(
+    kind: CompletionItemKind,
+    is_selected: bool,
+    style: &EditorStyle,
+    window: &Window,
+    cx: &App,
+) -> Option<AnyElement> {
+    if !matches!(
+        kind,
+        CompletionItemKind::METHOD | CompletionItemKind::FUNCTION | CompletionItemKind::CONSTRUCTOR
+    ) {
+        return None;
+    }
+
+    let color = if is_selected {
+        cx.theme().colors().text
+    } else {
+        completion_kind_highlight_name(kind)
+            .and_then(|name| {
+                style.syntax.style_for_name(name).or_else(|| {
+                    let (parent, _) = name.rsplit_once('.')?;
+                    style.syntax.style_for_name(parent)
+                })
+            })
+            .and_then(|highlight| highlight.color)
+            .unwrap_or(cx.theme().colors().icon_muted)
+    };
+
+    Some(
+        Icon::new(IconName::Box)
+            .size(IconSize::Custom(rems(
+                COMPLETION_ICON_SIZE / window.rem_size(),
+            )))
+            .color(Color::Custom(color))
+            .into_any_element(),
+    )
 }
 
 fn completion_kind_name(kind: CompletionItemKind) -> &'static str {
@@ -2061,6 +2152,7 @@ impl CodeActionsMenu {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::FontWeight;
 
     fn bold() -> HighlightStyle {
         FontWeight::BOLD.into()

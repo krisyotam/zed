@@ -2,7 +2,7 @@ use gpui::{
     AnyView, App, DismissEvent, Entity, EventEmitter, FocusHandle, Global, ManagedView,
     MouseButton, Subscription, WeakFocusHandle,
 };
-use ui::prelude::*;
+use ui::{Chrome, prelude::*};
 
 #[derive(Debug)]
 pub enum DismissDecision {
@@ -308,9 +308,11 @@ impl Render for ModalLayer {
                 }),
             )
             .child(
+                // Modals hang from the bottom of the title bar, centered in the
+                // window, as Cursor's quick input does.
                 v_flex()
                     .h(px(0.0))
-                    .top_20()
+                    .top(Chrome::TITLE_BAR_HEIGHT)
                     .items_center()
                     .track_focus(&active_modal.focus_handle)
                     .child(

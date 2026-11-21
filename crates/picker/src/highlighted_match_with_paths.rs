@@ -88,7 +88,7 @@ impl RenderOnce for HighlightedMatchWithPaths {
                         this.child(
                             Icon::new(IconName::Check)
                                 .size(IconSize::Small)
-                                .color(Color::Accent),
+                                .color(Color::Default),
                         )
                     }),
             )

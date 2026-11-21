@@ -212,6 +212,17 @@ impl Centered {
             preview_size: ViewportFraction::ZERO,
         }
     }
+
+    /// The default size for a modal picker (no preview): the width and max
+    /// height of Cursor's quick input, in pixels at the window's rem size.
+    pub(crate) fn modal(window: &Window) -> Self {
+        let rem_size = window.rem_size();
+        Centered {
+            width: RelativeWidth::rems(Rems(crate::MODAL_WIDTH / rem_size)),
+            height: RelativeHeight::rems(Rems(crate::MODAL_RESULTS_MAX_HEIGHT / rem_size)),
+            preview_size: ViewportFraction::ZERO,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]

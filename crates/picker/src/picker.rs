@@ -45,6 +45,20 @@ pub use ui_input::ErasedEditor;
 pub const DEFAULT_MODAL_WIDTH: Rems = Rems(34.0);
 pub const DEFAULT_MODAL_MAX_HEIGHT: Rems = Rems(24.0);
 
+/// Width of a modal picker, as Cursor's quick input.
+pub(crate) const MODAL_WIDTH: Pixels = px(820.);
+/// Height of the results of a modal picker at most: Cursor's quick input is
+/// 440px tall at most, 33px of which hold the query field.
+pub(crate) const MODAL_RESULTS_MAX_HEIGHT: Pixels = px(407.);
+/// A modal picker is never wider than the window minus this.
+pub(crate) const MODAL_WINDOW_MARGIN: Pixels = px(40.);
+/// Space below each result row of a modal picker.
+pub(crate) const MODAL_ROW_GAP: Pixels = px(3.);
+/// Distance between the result rows of a modal picker and its sides.
+pub(crate) const MODAL_ROW_MARGIN: Pixels = px(5.);
+/// Space below the last result row of a modal picker, on top of its row gap.
+pub(crate) const MODAL_RESULTS_BOTTOM_PADDING: Pixels = px(2.);
+
 enum ElementContainer {
     List(ListState),
     UniformList(UniformListScrollHandle),
@@ -150,6 +164,10 @@ pub struct Picker<D: PickerDelegate> {
     /// picker open while that menu has focus.
     actions_menu_handle: PopoverMenuHandle<ContextMenu>,
     reopenable: bool,
+    /// Whether the opening width or max height was set by the caller rather
+    /// than left at the modal default.
+    explicit_width: bool,
+    explicit_height: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -569,22 +587,21 @@ impl<D: PickerDelegate> Picker<D> {
             persistence::try_load_shape(D::name(), preview.as_ref().map(|p| p.layout), cx)
                 .log_err()
                 .flatten();
-        // Every picker opens at the standard "simple" size: a fixed width and a
-        // standard max height it shrinks below when there's little content.
+        // Every picker opens at the size of Cursor's quick input: a fixed width
+        // and a max height it shrinks below when there's little content.
         // Showing a preview expands it to the larger "telescope" size (see
-        // `default_shape_for_layout`).
-        let default_shape = shape::Centered::simple();
+        // `default_shape_for_layout`). Pickers presented inside another
+        // surface go back to the standard size (see `use_standard_size`).
+        let default_shape = shape::Centered::modal(window);
         let initial_layout = preview
             .as_ref()
             .map(|p| p.layout)
             .unwrap_or(preview::Layout::Hidden);
         let mut size_bounds = shape::SizeBounds::default();
-        // For a plain picker the whole-picker minimum is just its opening width,
-        // so it can't be resized/clamped narrower than it opens. Preview pickers
-        // keep the standard per-pane minimums.
-        if !has_preview && let Some(width) = default_shape.width.as_rems() {
-            size_bounds.min_results.width = width;
-        }
+        // The modal width shrinks with the window rather than holding a
+        // minimum, so it is never wider than the window minus a margin.
+        size_bounds.max_width =
+            shape::RelativeWidth::FULL - Rems(MODAL_WINDOW_MARGIN / window.rem_size());
         let mut this = Self {
             delegate,
             head,
@@ -610,6 +627,8 @@ impl<D: PickerDelegate> Picker<D> {
             size_bounds,
             actions_menu_handle: PopoverMenuHandle::default(),
             reopenable: true,
+            explicit_width: false,
+            explicit_height: false,
         };
         // give delegate the initial preview layout
         this.delegate
@@ -644,6 +663,7 @@ impl<D: PickerDelegate> Picker<D> {
     /// it can't be resized or clamped narrower than it opens.
     pub fn initial_width(mut self, width: impl Into<RelativeWidth>) -> Self {
         let width = width.into();
+        self.explicit_width = true;
         self.default_shape.width = width;
         if self.live_shape_is_hidden_default() {
             self.shape.set_initial_width(width);
@@ -664,6 +684,7 @@ impl<D: PickerDelegate> Picker<D> {
     /// view, which is taller).
     pub fn max_height(mut self, height: impl Into<RelativeHeight>) -> Self {
         let height = height.into();
+        self.explicit_height = true;
         self.default_shape.height = height;
         if self.live_shape_is_hidden_default() {
             self.shape.set_initial_height(height);
@@ -718,6 +739,7 @@ impl<D: PickerDelegate> Picker<D> {
     /// modal. Use [`popover`](Self::popover) instead for menu-attached pickers.
     pub fn embedded(mut self) -> Self {
         self.presentation = Presentation::Embedded;
+        self.use_standard_size();
         self
     }
 
@@ -731,6 +753,34 @@ impl<D: PickerDelegate> Picker<D> {
 
     pub(crate) fn set_popover(&mut self) {
         self.presentation = Presentation::Popover;
+        self.use_standard_size();
+    }
+
+    /// Pickers inside a menu or another surface keep the standard size and
+    /// minimum width instead of the modal size, unless their caller set one.
+    fn use_standard_size(&mut self) {
+        let standard = shape::Centered::simple();
+        if !self.explicit_width {
+            self.default_shape.width = standard.width;
+            if self.live_shape_is_hidden_default() {
+                self.shape.set_initial_width(standard.width);
+            }
+            if self.preview.is_none() {
+                self.size_bounds.min_results.width = DEFAULT_MODAL_WIDTH;
+            }
+            self.size_bounds.max_width = shape::SizeBounds::default().max_width;
+        }
+        if !self.explicit_height {
+            self.default_shape.height = standard.height;
+            if self.live_shape_is_hidden_default() {
+                self.shape.set_initial_height(standard.height);
+            }
+        }
+    }
+
+    /// Whether the picker is a modal of its own, drawn as Cursor's quick input.
+    fn is_modal(&self) -> bool {
+        matches!(self.presentation, Presentation::Modal { .. })
     }
 
     /// Controls whether the user can drag to resize the picker (and whether its
@@ -1322,12 +1372,15 @@ impl<D: PickerDelegate> Picker<D> {
         let use_fallback_indicator =
             multi_select_active && selectable && item_with_checkbox.is_none();
         let focus_handle = self.focus_handle(cx);
+        let is_modal = self.is_modal();
 
         div()
             .id(("item", ix))
+            // Cursor's quick input leaves a gap below every row.
+            .when(is_modal, |this| this.pb(MODAL_ROW_GAP))
             .when(selectable, |this| this.cursor_pointer())
             .when(use_fallback_indicator, |this| {
-                this.hover(|s| s.bg(cx.theme().colors().ghost_element_hover))
+                this.hover(|s| s.bg(ui::Chrome::hover_background(cx)))
             })
             .when(multi_select_active && selectable, |this| {
                 this.tooltip(Tooltip::element(move |_window, cx| {
@@ -1427,10 +1480,23 @@ impl<D: PickerDelegate> Picker<D> {
             .when(
                 self.delegate.separators_after_indices().contains(&ix),
                 |picker| {
-                    picker
-                        .border_color(cx.theme().colors().border_variant)
-                        .border_b_1()
-                        .py(px(-1.0))
+                    if is_modal {
+                        // A hairline across the row gap, as wide as the rows.
+                        picker.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left(MODAL_ROW_MARGIN)
+                                .right(MODAL_ROW_MARGIN)
+                                .h_px()
+                                .bg(ui::Chrome::divider(cx)),
+                        )
+                    } else {
+                        picker
+                            .border_color(cx.theme().colors().border_variant)
+                            .border_b_1()
+                            .py(px(-1.0))
+                    }
                 },
             )
     }
@@ -1461,6 +1527,7 @@ impl<D: PickerDelegate> Picker<D> {
         } else {
             ListSizingBehavior::Infer
         };
+        let is_modal = self.is_modal();
 
         match &self.element_container {
             ElementContainer::UniformList(scroll_handle) => uniform_list(
@@ -1474,7 +1541,13 @@ impl<D: PickerDelegate> Picker<D> {
             )
             .with_sizing_behavior(sizing_behavior)
             .flex_grow_1()
-            .py_1()
+            .map(|this| {
+                if is_modal {
+                    this.pb(MODAL_RESULTS_BOTTOM_PADDING)
+                } else {
+                    this.py_1()
+                }
+            })
             .track_scroll(&scroll_handle)
             .into_any_element(),
             ElementContainer::List(state) => list(
@@ -1485,7 +1558,13 @@ impl<D: PickerDelegate> Picker<D> {
             )
             .with_sizing_behavior(sizing_behavior)
             .flex_grow_1()
-            .py(DynamicSpacing::Base04.rems(cx))
+            .map(|this| {
+                if is_modal {
+                    this.pb(MODAL_RESULTS_BOTTOM_PADDING)
+                } else {
+                    this.py(DynamicSpacing::Base04.rems(cx))
+                }
+            })
             .into_any_element(),
         }
     }

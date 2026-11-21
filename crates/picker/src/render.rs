@@ -4,14 +4,14 @@ use theme_settings::ThemeSettings;
 use ui::{
     ActiveTheme, Color, Context, Disableable, DocumentationAside, DocumentationSide, FluentBuilder,
     InteractiveElement, IntoElement, Label, LabelCommon, ListItem, ListItemSpacing, ParentElement,
-    Render, ScrollAxes, Scrollbars, Styled, StyledExt, Window, WithScrollbar, div, h_flex,
+    Render, ScrollAxes, Scrollbars, Styled, Window, WithScrollbar, div, h_flex,
     rems_from_px, utils::WithRemSize, v_flex,
 };
 
 use crate::shape::Shape;
 use crate::{
-    ElementContainer, Picker, PickerDelegate, PickerEditorPosition, Preview, ToggleMultiSelect,
-    head::Head,
+    ElementContainer, Picker, PickerDelegate, PickerEditorPosition, Presentation, Preview,
+    ToggleMultiSelect, head::Head,
     preview::Layout,
     render::window_controls::{Bottom, Left, LeftCorner, Middle, Right, RightCorner},
 };
@@ -19,10 +19,14 @@ use crate::{persistence, preview};
 use gpui::Action as _;
 use gpui::Focusable as _;
 use std::sync::Arc;
-use ui::{Divider, Tooltip, prelude::*};
+use ui::{Chrome, Tooltip, prelude::*};
 use ui_input::ErasedEditor;
 
 pub mod window_controls;
+
+const QUERY_FIELD_HEIGHT: Pixels = px(23.);
+/// Distance between the query field and the sides of the picker.
+const QUERY_FIELD_MARGIN: Pixels = px(6.);
 
 impl<D: PickerDelegate> Render for Picker<D> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -70,7 +74,11 @@ impl<D: PickerDelegate> Render for Picker<D> {
         // off.
         let has_preview = self.preview.is_some();
         let content = div()
-            .when(self.draws_own_container(), |this| this.elevation_3(cx))
+            .map(|this| match self.presentation {
+                Presentation::Modal { .. } => ui::picker_surface(this, cx),
+                Presentation::Popover => ui::menu_surface(this, cx),
+                Presentation::Embedded => this,
+            })
             .when(has_preview, |this| this.overflow_hidden())
             .child(content);
 
@@ -104,25 +112,28 @@ impl<D: PickerDelegate> Picker<D> {
         }
         let editor_position = self.delegate.editor_position();
 
+        // Cursor's query field: a 23px row with no border or fill of its own,
+        // 4px below the top of the picker and 6px above the first result.
         v_flex()
-            .when(editor_position == PickerEditorPosition::End, |this| {
-                this.child(Divider::horizontal())
+            .px(QUERY_FIELD_MARGIN)
+            .map(|this| match editor_position {
+                PickerEditorPosition::Start => this.pt(px(4.)).pb(px(6.)),
+                PickerEditorPosition::End => this.pt(px(6.)).pb(px(4.)),
             })
             .child(
                 h_flex()
-                    .h_9()
-                    .px_2p5()
+                    .h(QUERY_FIELD_HEIGHT)
+                    .px(px(7.))
+                    .gap_1()
                     .flex_none()
                     .overflow_hidden()
+                    .text_size(Chrome::TEXT_SIZE)
                     .child(div().flex_1().child(editor.render(window, cx)))
                     .children(self.delegate.searchbar_trailer(window, cx))
                     .when(self.delegate.supports_multi_select(), |this| {
                         this.child(self.render_multi_select_toggle(cx))
                     }),
             )
-            .when(editor_position == PickerEditorPosition::Start, |this| {
-                this.child(Divider::horizontal())
-            })
     }
 
     /// The multi-select toggle is picker-owned so it can reflect the mode,
@@ -284,9 +295,7 @@ impl<D: PickerDelegate> Picker<D> {
         };
 
         let render_aside = |aside: DocumentationAside, cx: &mut Context<Self>| {
-            WithRemSize::new(ui_font_size)
-                .occlude()
-                .elevation_2(cx)
+            ui::menu_surface(WithRemSize::new(ui_font_size).occlude(), cx)
                 .w_full()
                 .p_2()
                 .overflow_hidden()

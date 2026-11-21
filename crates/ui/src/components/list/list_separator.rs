@@ -8,7 +8,7 @@ impl RenderOnce for ListSeparator {
         div()
             .h_px()
             .w_full()
-            .my(DynamicSpacing::Base06.rems(cx))
-            .bg(cx.theme().colors().border_variant)
+            .my(px(5.))
+            .bg(cx.theme().colors().text.opacity(0.08))
     }
 }

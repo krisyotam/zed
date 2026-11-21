@@ -4,7 +4,26 @@ use component::{Component, ComponentScope, example_group_with_title, single_exam
 use gpui::{AnyElement, AnyView, ClickEvent, MouseButton, MouseDownEvent, Pixels, Role, px};
 use smallvec::SmallVec;
 
-use crate::{Disclosure, prelude::*};
+use crate::{Chrome, Disclosure, prelude::*};
+
+/// Gap between an inset row and the left and right edges of its list, as in
+/// Cursor's quick input.
+const INSET_ROW_MARGIN: Pixels = px(5.);
+/// Distance from the left edge of an inset row to its content.
+const INSET_ROW_PADDING: Pixels = px(7.);
+const INSET_ROW_RADIUS: Pixels = px(6.);
+
+/// Gap between a menu item and the left and right edges of its menu.
+const MENU_ITEM_MARGIN: Pixels = px(4.);
+const MENU_ITEM_HEIGHT: Pixels = px(26.);
+const MENU_ITEM_RADIUS: Pixels = px(4.);
+/// Distance from the edges of a menu item to its check mark and to its
+/// submenu chevron.
+const MENU_ITEM_PADDING: Pixels = px(8.);
+/// Width kept free before a menu item's label for a check mark or icon, so
+/// every label in a menu starts 26px from the item's left edge.
+const MENU_ITEM_LEADING_WIDTH: Pixels = px(16.);
+const MENU_ITEM_LEADING_GAP: Pixels = px(2.);
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy, Default)]
 pub enum ListItemSpacing {
@@ -55,6 +74,7 @@ pub struct ListItem {
     always_show_disclosure_icon: bool,
     outlined: bool,
     rounded: bool,
+    menu_item: bool,
     overflow_x: bool,
     focused: Option<bool>,
     dock: Option<DockSide>,
@@ -91,6 +111,7 @@ impl ListItem {
             always_show_disclosure_icon: false,
             outlined: false,
             rounded: false,
+            menu_item: false,
             overflow_x: false,
             focused: None,
             dock: None,
@@ -254,6 +275,15 @@ impl ListItem {
         self
     }
 
+    /// Draws an inset item as a row of a dropdown or context menu: 26px tall
+    /// with a 4px corner radius, the start slot in a 16px column 8px from the
+    /// left edge so every label in the menu lines up 26px in, and the selected
+    /// fill on hover.
+    pub fn menu_item(mut self, menu_item: bool) -> Self {
+        self.menu_item = menu_item;
+        self
+    }
+
     pub fn overflow_x(mut self) -> Self {
         self.overflow_x = true;
         self
@@ -297,6 +327,16 @@ impl ParentElement for ListItem {
 
 impl RenderOnce for ListItem {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let menu_item = self.inset && self.menu_item;
+        let has_height = self.height.is_some();
+        let selected_background = Chrome::selected_background(cx);
+        // Menus fill the item under the pointer like the keyboard-selected one.
+        let inset_hover_background = if menu_item {
+            selected_background
+        } else {
+            Chrome::hover_background(cx)
+        };
+
         h_flex()
             .id(self.id)
             .when_some(self.group_name, |this, group| this.group(group))
@@ -306,7 +346,11 @@ impl RenderOnce for ListItem {
             // When an item is inset draw the indent spacing outside of the item
             .when(self.inset, |this| {
                 this.ml(self.indent_level as f32 * self.indent_step_size)
-                    .px(DynamicSpacing::Base04.rems(cx))
+                    .px(if menu_item {
+                        MENU_ITEM_MARGIN
+                    } else {
+                        INSET_ROW_MARGIN
+                    })
             })
             .when(!self.inset, |this| {
                 this.when_some(self.focused, |this, focused| {
@@ -361,26 +405,47 @@ impl RenderOnce for ListItem {
                     .w_full()
                     .relative()
                     .gap_1()
-                    .px(DynamicSpacing::Base06.rems(cx))
+                    .map(|this| {
+                        if menu_item {
+                            this.px(MENU_ITEM_PADDING)
+                        } else if self.inset {
+                            this.px(INSET_ROW_PADDING)
+                        } else {
+                            this.px(DynamicSpacing::Base06.rems(cx))
+                        }
+                    })
                     .map(|this| match self.spacing {
+                        // Inset rows get their height from the row minimum below.
+                        _ if self.inset => this,
                         ListItemSpacing::Dense => this,
                         ListItemSpacing::ExtraDense => this.py_neg_px(),
                         ListItemSpacing::Sparse => this.py_1(),
                     })
                     .when(self.inset, |this| {
-                        this.when_some(self.focused, |this, focused| {
-                            if focused && !self.disabled {
-                                this.border_1()
-                                    .border_color(cx.theme().colors().border_focused)
+                        this.map(|this| {
+                            if has_height {
+                                this.h_full()
+                            } else if menu_item {
+                                this.min_h(MENU_ITEM_HEIGHT)
                             } else {
-                                this.border_1()
+                                this.min_h(Chrome::ROW_HEIGHT)
                             }
                         })
+                        // Keyboard focus and selection show as a fill, never an outline.
+                        .when(
+                            self.focused == Some(true) && !self.disabled,
+                            |this| this.bg(selected_background),
+                        )
                         .when(self.selectable && !self.disabled, |this| {
-                            this.hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
-                                .active(|style| style.bg(cx.theme().colors().ghost_element_active))
-                                .when(self.selected, |this| {
-                                    this.bg(cx.theme().colors().ghost_element_selected)
+                            // The hover fill is lighter, so it must not replace
+                            // the fill of the selected row under the pointer.
+                            this.active(|style| style.bg(selected_background))
+                                .map(|this| {
+                                    if self.selected {
+                                        this.bg(selected_background)
+                                    } else {
+                                        this.hover(|style| style.bg(inset_hover_background))
+                                    }
                                 })
                         })
                     })
@@ -401,8 +466,10 @@ impl RenderOnce for ListItem {
                     })
                     .when_some(self.tooltip, |this, tooltip| this.tooltip(tooltip))
                     .map(|this| {
-                        if self.inset {
-                            this.rounded_sm()
+                        if menu_item {
+                            this.rounded(MENU_ITEM_RADIUS)
+                        } else if self.inset {
+                            this.rounded(INSET_ROW_RADIUS)
                         } else {
                             // When an item is not inset draw the indent spacing inside of the item
                             this.ml(self.indent_level as f32 * self.indent_step_size)
@@ -426,7 +493,6 @@ impl RenderOnce for ListItem {
                             .flex_grow_1()
                             .flex_shrink_0()
                             .flex_basis(relative(0.25))
-                            .gap(DynamicSpacing::Base06.rems(cx))
                             .map(|list_content| {
                                 if self.overflow_x {
                                     list_content
@@ -434,7 +500,21 @@ impl RenderOnce for ListItem {
                                     list_content.overflow_hidden()
                                 }
                             })
-                            .children(self.start_slot)
+                            .map(|list_content| {
+                                if menu_item {
+                                    list_content.gap(MENU_ITEM_LEADING_GAP).child(
+                                        h_flex()
+                                            .flex_none()
+                                            .w(MENU_ITEM_LEADING_WIDTH)
+                                            .justify_center()
+                                            .children(self.start_slot),
+                                    )
+                                } else {
+                                    list_content
+                                        .gap(DynamicSpacing::Base06.rems(cx))
+                                        .children(self.start_slot)
+                                }
+                            })
                             .children(self.children),
                     )
                     .when(self.end_slot.is_some(), |this| this.justify_between())

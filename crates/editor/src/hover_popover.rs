@@ -37,6 +37,7 @@ pub const MIN_POPOVER_CHARACTER_WIDTH: f32 = 20.;
 pub const MIN_POPOVER_LINE_HEIGHT: f32 = 4.;
 pub const POPOVER_RIGHT_OFFSET: Pixels = px(8.0);
 pub const HOVER_POPOVER_GAP: Pixels = px(10.);
+const HOVER_TEXT_SIZE: Pixels = px(13.);
 
 /// Bindable action which uses the most recent selection head to trigger a hover
 pub fn hover(editor: &mut Editor, _: &Hover, window: &mut Window, cx: &mut Context<Editor>) {
@@ -692,20 +693,24 @@ pub fn hover_markdown_style(window: &Window, cx: &App) -> MarkdownStyle {
     let buffer_font_features = settings.buffer_font.features.clone();
     let buffer_font_fallbacks = settings.buffer_font.fallbacks.clone();
     let buffer_font_weight = settings.buffer_font.weight;
+    let buffer_font_size = settings.buffer_font_size(cx);
 
+    // Cursor's hover: 13px interface text, code in the editor font.
     let mut base_text_style = window.text_style();
     base_text_style.refine(&TextStyleRefinement {
         font_family: Some(ui_font_family),
         font_features: Some(ui_font_features),
         font_fallbacks: ui_font_fallbacks,
+        font_size: Some(HOVER_TEXT_SIZE.into()),
         color: Some(cx.theme().colors().editor_foreground),
         ..Default::default()
     });
     MarkdownStyle {
         base_text_style,
         code_block: StyleRefinement::default()
-            .my(rems(1.))
+            .my(px(4.))
             .font_buffer(cx)
+            .text_size(buffer_font_size)
             .font_features(buffer_font_features.clone())
             .font_weight(buffer_font_weight),
         inline_code: TextStyleRefinement {
@@ -716,7 +721,7 @@ pub fn hover_markdown_style(window: &Window, cx: &App) -> MarkdownStyle {
             font_weight: Some(buffer_font_weight),
             ..Default::default()
         },
-        rule_color: cx.theme().colors().border,
+        rule_color: ui::hover_card_border(cx),
         block_quote_border_color: Color::Muted.color(cx),
         block_quote: TextStyleRefinement {
             color: Some(Color::Muted.color(cx)),
@@ -1061,10 +1066,7 @@ impl InfoPopover {
         let this = cx.entity().downgrade();
         let this2 = this.clone();
         let bounds_cell = self.last_bounds.clone();
-        div()
-            .id("info_popover")
-            .occlude()
-            .elevation_2(cx)
+        ui::hover_card_surface(div().id("info_popover").occlude(), cx)
             .child(
                 canvas(
                     {
@@ -1121,7 +1123,8 @@ impl InfoPopover {
                                         cx,
                                     )
                                 })
-                                .p_2(),
+                                .px(px(8.))
+                                .py(px(4.)),
                         ),
                 )
                 .custom_scrollbars(
@@ -1167,10 +1170,7 @@ impl DiagnosticPopover {
         let keyboard_grace = Rc::clone(&self.keyboard_grace);
         let this = cx.entity().downgrade();
         let bounds_cell = self.last_bounds.clone();
-        div()
-            .id("diagnostic")
-            .occlude()
-            .elevation_2_borderless(cx)
+        ui::hover_card_surface(div().id("diagnostic").occlude(), cx)
             .child(
                 canvas(
                     {
@@ -1217,7 +1217,7 @@ impl DiagnosticPopover {
                     .bg(self.background_color)
                     .border_1()
                     .border_color(self.border_color)
-                    .rounded_lg()
+                    .rounded(ui::EDITOR_WIDGET_RADIUS)
                     .child(
                         div()
                             .id("diagnostic-content-container")
