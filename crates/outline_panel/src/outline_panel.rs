@@ -665,6 +665,10 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
+fn rems_for_pixels(size: Pixels, window: &Window) -> gpui::Rems {
+    gpui::rems(size / window.rem_size())
+}
+
 impl OutlinePanel {
     pub fn new_embedded(
         workspace: &mut Workspace,
@@ -2756,9 +2760,12 @@ impl OutlinePanel {
                     style
                 } else {
                     let hover_color = cx.theme().colors().ghost_element_hover;
-                    style
-                        .bg(hover_color)
-                        .when(!self.embedded, |style| style.border_color(hover_color))
+                    let style = style.bg(hover_color);
+                    if self.embedded {
+                        style
+                    } else {
+                        style.border_color(hover_color)
+                    }
                 }
             })
             .when(
