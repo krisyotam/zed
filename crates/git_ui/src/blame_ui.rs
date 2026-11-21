@@ -17,7 +17,7 @@ use settings::Settings as _;
 use theme_settings::ThemeSettings;
 use time::OffsetDateTime;
 use ui::{ContextMenu, CopyButton, Divider, prelude::*, tooltip_container};
-use workspace::Workspace;
+use workspace::{StatusBarButton, Workspace};
 
 const GIT_BLAME_MAX_AUTHOR_CHARS_DISPLAYED: usize = 20;
 const GIT_BLAME_GUTTER_MARGIN: Rems = rems(0.5);
@@ -77,13 +77,10 @@ impl Render for GitBlameStatus {
 
         div().when_some(self.text.clone(), |el, text| {
             el.child(
-                Button::new("git-blame-status", text.clone())
-                    .label_size(LabelSize::Small)
-                    .start_icon(
-                        Icon::new(IconName::FileGit)
-                            .size(IconSize::Small)
-                            .color(Color::Hint),
-                    )
+                StatusBarButton::new("git-blame-status")
+                    .icon(IconName::FileGit)
+                    .label(text.clone())
+                    .truncate(true)
                     .on_click(cx.listener(|this, _, window, cx| {
                         if let Some(editor) = this.active_editor.clone() {
                             let focus_handle = gpui::Focusable::focus_handle(editor.read(cx), cx);

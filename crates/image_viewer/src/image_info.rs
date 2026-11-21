@@ -3,7 +3,7 @@ use project::image_store::{ImageFormat, ImageMetadata};
 use settings::Settings;
 use ui::prelude::*;
 use util::size::format_file_size;
-use workspace::{HideStatusItem, ItemHandle, StatusItemView, Workspace};
+use workspace::{HideStatusItem, ItemHandle, StatusBarButton, StatusItemView, Workspace};
 
 use crate::{ImageFileSizeUnit, ImageView, ImageViewerSettings};
 
@@ -77,7 +77,7 @@ impl Render for ImageInfo {
             .to_string(),
         );
 
-        div().child(Label::new(components.join(" • ")).size(LabelSize::Small))
+        div().child(StatusBarButton::new("image-info").label(components.join(" • ")))
     }
 }
 

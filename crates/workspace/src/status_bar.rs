@@ -1,15 +1,312 @@
 use crate::{
-    ItemHandle, MultiWorkspace, Pane, SidebarSide, ToggleWorkspaceSidebar,
+    ItemHandle, MultiWorkspace, Pane, SidebarSide, ToggleWorkspaceSidebar, dock::PanelButtons,
     sidebar_side_context_menu,
 };
 use gpui::{
-    Anchor, AnyView, App, Context, Decorations, Entity, FocusHandle, Focusable, IntoElement,
-    ParentElement, Render, Role, SharedString, Styled, Subscription, WeakEntity, Window,
+    Anchor, Animation, AnimationExt, AnyElement, AnyView, App, ClickEvent, Context, CursorStyle,
+    Decorations, ElementId, Entity, FocusHandle, Focusable, Hsla, IntoElement, MouseButton,
+    ParentElement, Render, Role, SharedString, Styled, Subscription, Svg, Transformation,
+    WeakEntity, Window, percentage, svg,
 };
 use settings::{SettingsContent, update_settings_file};
-use std::{any::TypeId, sync::Arc};
+use smallvec::SmallVec;
+use std::{any::TypeId, sync::Arc, time::Duration};
 use theme::CLIENT_SIDE_DECORATION_ROUNDING;
-use ui::{ContextMenu, Divider, IconPosition, Indicator, Tooltip, prelude::*, right_click_menu};
+use ui::{
+    Chrome, ContextMenu, ElevationIndex, IconPosition, Indicator, Tooltip, prelude::*,
+    right_click_menu,
+};
+
+const STATUS_ITEM_PADDING: Pixels = px(5.);
+const STATUS_ITEM_MARGIN: Pixels = px(3.);
+const STATUS_ICON_SIZE: Pixels = px(14.);
+const STATUS_ITEM_GAP: Pixels = px(3.);
+/// Cursor leaves this much room after the last item on the right.
+const STATUS_BAR_END_PADDING: Pixels = px(7.);
+
+/// A status bar icon at the status bar's icon size, drawn in `color`.
+pub fn status_bar_icon(icon: IconName, color: Hsla) -> Svg {
+    svg()
+        .path(icon.path())
+        .size(STATUS_ICON_SIZE)
+        .flex_none()
+        .text_color(color)
+}
+
+/// An item in the status bar: a hit area as tall as the bar with flat hover
+/// fill and square corners, holding an optional icon, an optional label and
+/// any further children, all in the status bar's text size and color.
+///
+/// Items without a click handler render as plain text with no hover fill.
+#[derive(IntoElement)]
+pub struct StatusBarButton {
+    id: ElementId,
+    icon: Option<IconName>,
+    icon_color: Option<Hsla>,
+    indicator: Option<Indicator>,
+    loading: bool,
+    label: Option<SharedString>,
+    truncate: bool,
+    text_color: Option<Hsla>,
+    background: Option<Hsla>,
+    alpha: Option<f32>,
+    children: SmallVec<[AnyElement; 2]>,
+    tooltip: Option<Box<dyn Fn(&mut Window, &mut App) -> AnyView>>,
+    on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
+    cursor_style: CursorStyle,
+    tab_index: Option<isize>,
+    aria_label: Option<SharedString>,
+    focus_handle: Option<FocusHandle>,
+    disabled: bool,
+    selected: bool,
+}
+
+impl StatusBarButton {
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Self {
+            id: id.into(),
+            icon: None,
+            icon_color: None,
+            indicator: None,
+            loading: false,
+            label: None,
+            truncate: false,
+            text_color: None,
+            background: None,
+            alpha: None,
+            children: SmallVec::new(),
+            tooltip: None,
+            on_click: None,
+            cursor_style: CursorStyle::PointingHand,
+            tab_index: None,
+            aria_label: None,
+            focus_handle: None,
+            disabled: false,
+            selected: false,
+        }
+    }
+
+    pub fn icon(mut self, icon: IconName) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    pub fn icon_color(mut self, color: Hsla) -> Self {
+        self.icon_color = Some(color);
+        self
+    }
+
+    /// A dot drawn over the bottom right corner of the icon.
+    pub fn indicator(mut self, indicator: Indicator) -> Self {
+        self.indicator = Some(indicator);
+        self
+    }
+
+    /// Replaces the icon with a spinning progress icon.
+    pub fn loading(mut self, loading: bool) -> Self {
+        self.loading = loading;
+        self
+    }
+
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// Lets the item shrink when the bar runs out of room, cutting the label
+    /// off with an ellipsis.
+    pub fn truncate(mut self, truncate: bool) -> Self {
+        self.truncate = truncate;
+        self
+    }
+
+    pub fn text_color(mut self, color: Hsla) -> Self {
+        self.text_color = Some(color);
+        self
+    }
+
+    pub fn background(mut self, color: Hsla) -> Self {
+        self.background = Some(color);
+        self
+    }
+
+    pub fn alpha(mut self, alpha: f32) -> Self {
+        self.alpha = Some(alpha);
+        self
+    }
+
+    pub fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.aria_label = Some(label.into());
+        self
+    }
+}
+
+impl Clickable for StatusBarButton {
+    fn on_click(mut self, handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.on_click = Some(Box::new(handler));
+        self
+    }
+
+    fn cursor_style(mut self, cursor_style: CursorStyle) -> Self {
+        self.cursor_style = cursor_style;
+        self
+    }
+}
+
+impl Toggleable for StatusBarButton {
+    fn toggle_state(mut self, selected: bool) -> Self {
+        self.selected = selected;
+        self
+    }
+}
+
+impl Disableable for StatusBarButton {
+    fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+}
+
+impl ButtonCommon for StatusBarButton {
+    fn id(&self) -> &ElementId {
+        &self.id
+    }
+
+    /// Status bar items have one look, so the style is ignored.
+    fn style(self, _style: ButtonStyle) -> Self {
+        self
+    }
+
+    /// Status bar items are always as tall as the bar, so the size is ignored.
+    fn size(self, _size: ButtonSize) -> Self {
+        self
+    }
+
+    fn tooltip(mut self, tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static) -> Self {
+        self.tooltip = Some(Box::new(tooltip));
+        self
+    }
+
+    fn tab_index(mut self, tab_index: impl Into<isize>) -> Self {
+        self.tab_index = Some(tab_index.into());
+        self
+    }
+
+    fn layer(self, _elevation: ElevationIndex) -> Self {
+        self
+    }
+
+    fn track_focus(mut self, focus_handle: &FocusHandle) -> Self {
+        self.focus_handle = Some(focus_handle.clone());
+        self
+    }
+}
+
+impl ParentElement for StatusBarButton {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.children.extend(elements)
+    }
+}
+
+impl RenderOnce for StatusBarButton {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let foreground = Chrome::status_bar_foreground(cx);
+        let hover_background = Chrome::hover_background(cx);
+        let indicator_border_color = cx.theme().colors().status_bar_background;
+        let icon_color = self.icon_color.unwrap_or(foreground);
+        let is_clickable = self.on_click.is_some() && !self.disabled;
+
+        let icon = if self.loading {
+            Some(
+                status_bar_icon(IconName::LoadCircle, icon_color)
+                    .with_animation(
+                        "status-bar-item-loading",
+                        Animation::new(Duration::from_secs(2)).repeat(),
+                        |icon, delta| {
+                            icon.with_transformation(Transformation::rotate(percentage(delta)))
+                        },
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            self.icon
+                .map(|icon| status_bar_icon(icon, icon_color).into_any_element())
+        };
+        let icon = icon.map(|icon| {
+            div()
+                .relative()
+                .flex_none()
+                .child(icon)
+                .when_some(self.indicator, |this, indicator| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .size_2p5()
+                            .border_2()
+                            .border_color(indicator_border_color)
+                            .rounded_full()
+                            .bottom_neg_0p5()
+                            .right_neg_0p5()
+                            .child(indicator),
+                    )
+                })
+        });
+
+        h_flex()
+            .id(self.id)
+            .when(self.on_click.is_some(), |this| this.role(Role::Button))
+            .when_some(self.aria_label, |this, label| this.aria_label(label))
+            .when_some(self.tab_index, |this, tab_index| this.tab_index(tab_index))
+            .when_some(self.focus_handle, |this, focus_handle| {
+                this.track_focus(&focus_handle)
+            })
+            .map(|this| {
+                if self.truncate {
+                    this.flex_shrink_1().min_w_0()
+                } else {
+                    this.flex_none()
+                }
+            })
+            .h(Chrome::STATUS_BAR_HEIGHT)
+            .mx(STATUS_ITEM_MARGIN)
+            .px(STATUS_ITEM_PADDING)
+            .gap(STATUS_ITEM_GAP)
+            .font_ui(cx)
+            .text_size(Chrome::STATUS_TEXT_SIZE)
+            .text_color(self.text_color.unwrap_or(foreground))
+            .whitespace_nowrap()
+            .when_some(self.background, |this, background| this.bg(background))
+            .when_some(self.alpha, |this, alpha| this.opacity(alpha))
+            .when(self.selected, |this| this.bg(hover_background))
+            .when(is_clickable, |this| {
+                this.cursor(self.cursor_style)
+                    .hover(|style| style.bg(hover_background))
+                    .focus_visible(|style| style.bg(hover_background))
+            })
+            .when_some(
+                self.on_click.filter(|_| !self.disabled),
+                |this, on_click| {
+                    this.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                        .on_click(move |event, window, cx| {
+                            cx.stop_propagation();
+                            (on_click)(event, window, cx)
+                        })
+                },
+            )
+            .when_some(self.tooltip, |this, tooltip| {
+                this.tooltip(move |window, cx| tooltip(window, cx))
+            })
+            .children(icon)
+            .when_some(self.label, |this, label| {
+                if self.truncate {
+                    this.child(div().min_w_0().overflow_hidden().text_ellipsis().child(label))
+                } else {
+                    this.child(label)
+                }
+            })
+            .children(self.children)
+    }
+}
 
 /// Describes how a status-bar item can be hidden by the user.
 ///
@@ -147,10 +444,11 @@ impl Render for StatusBar {
                     }
                 }),
             )
+            .relative()
+            .flex_none()
             .w_full()
+            .h(Chrome::STATUS_BAR_HEIGHT)
             .justify_between()
-            .gap(DynamicSpacing::Base08.rems(cx))
-            .p(DynamicSpacing::Base04.rems(cx))
             .bg(cx.theme().colors().status_bar_background)
             .map(|el| match window.window_decorations() {
                 Decorations::Server => el,
@@ -165,7 +463,10 @@ impl Render for StatusBar {
                             && !(sidebar.open && sidebar.side == SidebarSide::Left),
                         |el| el.rounded_bl(CLIENT_SIDE_DECORATION_ROUNDING),
                     )
-                    // This border is to avoid a transparent gap in the rounded corners
+                    // This border is to avoid a transparent gap in the rounded corners.
+                    // The negative margin pushes it past the window edge, so the bar is
+                    // one pixel taller to keep its visible height.
+                    .h(Chrome::STATUS_BAR_HEIGHT + px(1.))
                     .mb(px(-1.))
                     .mt({
                         #[cfg(target_os = "linux")]
@@ -183,7 +484,24 @@ impl Render for StatusBar {
             })
             .child(self.render_left_tools(&sidebar, cx))
             .child(self.render_right_tools(&sidebar, cx))
+            // Drawn over the items like Cursor's top border, so the items keep the
+            // full height of the bar.
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w_full()
+                    .h(px(1.))
+                    .bg(Chrome::divider(cx)),
+            )
     }
+}
+
+/// The dock toggle buttons used to sit in the status bar. The title bar and the
+/// sidebar strip show them now, so the status bar skips them.
+fn is_shown_in_status_bar(item_type: TypeId) -> bool {
+    item_type != TypeId::of::<PanelButtons>()
 }
 
 impl StatusBar {
@@ -193,16 +511,22 @@ impl StatusBar {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         h_flex()
-            .gap_1()
+            .h_full()
             .min_w_0()
             .overflow_x_hidden()
             .when(
                 sidebar.show_toggle && !sidebar.open && sidebar.side == SidebarSide::Left,
                 |this| this.child(self.render_sidebar_toggle(sidebar, cx)),
             )
-            .children(self.left_items.iter().enumerate().map(|(index, item)| {
-                render_hideable_item("status-bar-left", index, item.as_ref(), cx)
-            }))
+            .children(
+                self.left_items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| is_shown_in_status_bar(item.item_type()))
+                    .map(|(index, item)| {
+                        render_hideable_item("status-bar-left", index, item.as_ref(), cx)
+                    }),
+            )
     }
 
     fn render_right_tools(
@@ -211,14 +535,16 @@ impl StatusBar {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         h_flex()
+            .h_full()
             .flex_shrink_0()
-            .gap_1()
+            .pr(STATUS_BAR_END_PADDING)
             .overflow_x_hidden()
             .children(
                 self.right_items
                     .iter()
                     .enumerate()
                     .rev()
+                    .filter(|(_, item)| is_shown_in_status_bar(item.item_type()))
                     .map(|(index, item)| {
                         render_hideable_item("status-bar-right", index, item.as_ref(), cx)
                     }),
@@ -236,9 +562,8 @@ impl StatusBar {
     ) -> impl IntoElement {
         let on_right = sidebar.side == SidebarSide::Right;
         let has_notifications = sidebar.has_notifications;
-        let indicator_border = cx.theme().colors().status_bar_background;
 
-        let toggle = sidebar_side_context_menu("sidebar-status-toggle-menu", cx)
+        sidebar_side_context_menu("sidebar-status-toggle-menu", cx)
             .anchor(if on_right {
                 Anchor::BottomRight
             } else {
@@ -250,41 +575,27 @@ impl StatusBar {
                 Anchor::TopLeft
             })
             .trigger(move |_is_active, _window, _cx| {
-                IconButton::new(
-                    "toggle-workspace-sidebar",
-                    if on_right {
+                StatusBarButton::new("toggle-workspace-sidebar")
+                    .icon(if on_right {
                         IconName::ThreadsSidebarRightClosed
                     } else {
                         IconName::ThreadsSidebarLeftClosed
-                    },
-                )
-                .icon_size(IconSize::Small)
-                .tab_index(0isize)
-                .aria_label("Open threads sidebar")
-                .when(has_notifications, |this| {
-                    this.indicator(Indicator::dot().color(Color::Accent))
-                        .indicator_border_color(Some(indicator_border))
-                })
-                .tooltip(move |_, cx| {
-                    Tooltip::for_action("Open Threads Sidebar", &ToggleWorkspaceSidebar, cx)
-                })
-                .on_click(move |_, window, cx| {
-                    if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
-                        multi_workspace.update(cx, |multi_workspace, cx| {
-                            multi_workspace.toggle_sidebar(window, cx);
-                        });
-                    }
-                })
-            });
-
-        h_flex()
-            .gap_0p5()
-            .when(on_right, |this| {
-                this.child(Divider::vertical().color(ui::DividerColor::Border))
-            })
-            .child(toggle)
-            .when(!on_right, |this| {
-                this.child(Divider::vertical().color(ui::DividerColor::Border))
+                    })
+                    .tab_index(0isize)
+                    .aria_label("Open threads sidebar")
+                    .when(has_notifications, |this| {
+                        this.indicator(Indicator::dot().color(Color::Accent))
+                    })
+                    .tooltip(move |_, cx| {
+                        Tooltip::for_action("Open Threads Sidebar", &ToggleWorkspaceSidebar, cx)
+                    })
+                    .on_click(move |_, window, cx| {
+                        if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
+                            multi_workspace.update(cx, |multi_workspace, cx| {
+                                multi_workspace.toggle_sidebar(window, cx);
+                            });
+                        }
+                    })
             })
     }
 }

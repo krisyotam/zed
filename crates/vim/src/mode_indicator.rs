@@ -1,8 +1,8 @@
-use gpui::{
-    App, Context, Element, Entity, FontWeight, Render, Subscription, WeakEntity, Window, div,
-};
+use gpui::{App, Context, Element, Entity, Render, Subscription, WeakEntity, Window, div};
 use ui::text_for_keystrokes;
-use workspace::{HideStatusItem, StatusItemView, item::ItemHandle, ui::prelude::*};
+use workspace::{
+    HideStatusItem, StatusBarButton, StatusItemView, item::ItemHandle, ui::prelude::*,
+};
 
 use crate::{Vim, VimEvent, VimGlobals};
 
@@ -146,33 +146,17 @@ impl Render for ModeIndicator {
             (pending.into(), Some(mode))
         };
         h_flex()
-            .gap_1()
             .when(!label.is_empty(), |el| {
-                el.child(
-                    Label::new(label)
-                        .line_height_style(LineHeightStyle::UiLabel)
-                        .weight(FontWeight::MEDIUM),
-                )
+                el.child(StatusBarButton::new("vim-pending-keys").label(label))
             })
             .when_some(mode, |el, mode| {
                 el.child(
-                    v_flex()
-                        .when(bg_color != system_transparent, |el| el.px_2())
-                        // match with other icons at the bottom that use default buttons
-                        .h(ButtonSize::Default.rems())
-                        .justify_center()
-                        .rounded_sm()
-                        .bg(bg_color)
-                        .child(
-                            Label::new(mode)
-                                .size(LabelSize::Small)
-                                .line_height_style(LineHeightStyle::UiLabel)
-                                .weight(FontWeight::MEDIUM)
-                                .when(
-                                    bg_color != system_transparent
-                                        && vim_mode_text != system_transparent,
-                                    |el| el.color(Color::Custom(vim_mode_text)),
-                                ),
+                    StatusBarButton::new("vim-mode")
+                        .label(mode)
+                        .when(bg_color != system_transparent, |el| el.background(bg_color))
+                        .when(
+                            bg_color != system_transparent && vim_mode_text != system_transparent,
+                            |el| el.text_color(vim_mode_text),
                         ),
                 )
             })

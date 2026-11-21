@@ -24,7 +24,7 @@ use std::{
 };
 use ui::{ContextMenu, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*};
 use util::truncate_and_trailoff;
-use workspace::{StatusItemView, Workspace, item::ItemHandle};
+use workspace::{StatusBarButton, StatusItemView, Workspace, item::ItemHandle};
 
 const GIT_OPERATION_DELAY: Duration = Duration::from_millis(0);
 
@@ -663,37 +663,34 @@ impl Render for ActivityIndicator {
         result.child(
             PopoverMenu::new("activity-indicator-popover")
                 .trigger(
-                    Button::new("activity-indicator-trigger", {
-                        if truncate_content {
+                    StatusBarButton::new("activity-indicator-trigger")
+                        .label(if truncate_content {
                             truncate_and_trailoff(&content.message, MAX_MESSAGE_LEN)
                         } else {
                             content.message.clone()
-                        }
-                    })
-                    .label_size(LabelSize::Small)
-                    .tab_index(0isize)
-                    .map(|this| match content.icon {
-                        ActivityIcon::LoadingSpinner => this.loading(true),
-                        ActivityIcon::Icon(icon_name) => this.start_icon(
-                            Icon::new(icon_name)
-                                .size(IconSize::Small)
-                                .color(Color::Muted),
-                        ),
-                    })
-                    .map(|button| {
-                        if truncate_content {
-                            button.tooltip(Tooltip::text(content.message))
-                        } else {
-                            button.when_some(content.tooltip_message, |this, tooltip_message| {
-                                this.tooltip(Tooltip::text(tooltip_message))
-                            })
-                        }
-                    })
-                    .when_some(content.on_click, |this, handler| {
-                        this.on_click(cx.listener(move |this, _, window, cx| {
-                            handler(this, window, cx);
-                        }))
-                    }),
+                        })
+                        .tab_index(0isize)
+                        .map(|this| match content.icon {
+                            ActivityIcon::LoadingSpinner => this.loading(true),
+                            ActivityIcon::Icon(icon_name) => this.icon(icon_name),
+                        })
+                        .map(|button| {
+                            if truncate_content {
+                                button.tooltip(Tooltip::text(content.message))
+                            } else {
+                                button.when_some(
+                                    content.tooltip_message,
+                                    |this, tooltip_message| {
+                                        this.tooltip(Tooltip::text(tooltip_message))
+                                    },
+                                )
+                            }
+                        })
+                        .when_some(content.on_click, |this, handler| {
+                            this.on_click(cx.listener(move |this, _, window, cx| {
+                                handler(this, window, cx);
+                            }))
+                        }),
                 )
                 .anchor(gpui::Anchor::BottomLeft)
                 .when(!has_click_handler, |this| {

@@ -31,14 +31,14 @@ use std::{
     time::Duration,
 };
 use ui::{
-    Clickable, ContextMenu, ContextMenuEntry, DocumentationSide, IconButton, IconButtonShape,
-    Indicator, PopoverMenu, PopoverMenuHandle, ProgressBar, Tooltip, prelude::*,
+    Clickable, ContextMenu, ContextMenuEntry, DocumentationSide, Indicator, PopoverMenu,
+    PopoverMenuHandle, ProgressBar, Tooltip, prelude::*,
 };
 use util::ResultExt as _;
 
 use workspace::{
-    HideStatusItem, StatusItemView, Toast, Workspace, create_and_open_local_file, item::ItemHandle,
-    notifications::NotificationId,
+    HideStatusItem, StatusBarButton, StatusItemView, Toast, Workspace, create_and_open_local_file,
+    item::ItemHandle, notifications::NotificationId,
 };
 use zed_actions::{OpenBrowser, OpenSettingsAt};
 
@@ -106,8 +106,8 @@ impl Render for EditPredictionButton {
 
                 if let Status::Error(e) = status {
                     return div().child(
-                        IconButton::new("copilot-error", icon)
-                            .icon_size(IconSize::Small)
+                        StatusBarButton::new("copilot-error")
+                            .icon(icon)
                             .tab_index(0isize)
                             .aria_label("GitHub Copilot")
                             .on_click(cx.listener(move |_, _, window, cx| {
@@ -181,7 +181,8 @@ impl Render for EditPredictionButton {
                         })
                         .anchor(Anchor::BottomRight)
                         .trigger_with_tooltip(
-                            IconButton::new("copilot-icon", icon)
+                            StatusBarButton::new("copilot-icon")
+                                .icon(icon)
                                 .tab_index(0isize)
                                 .aria_label("GitHub Copilot"),
                             |_window, cx| {
@@ -233,21 +234,15 @@ impl Render for EditPredictionButton {
                         })
                         .anchor(Anchor::BottomRight)
                         .trigger_with_tooltip(
-                            IconButton::new("codestral-icon", IconName::AiMistral)
-                                .shape(IconButtonShape::Square)
+                            StatusBarButton::new("codestral-icon")
+                                .icon(IconName::AiMistral)
                                 .tab_index(0isize)
                                 .aria_label("Edit Prediction")
                                 .when(!has_api_key, |this| {
                                     this.indicator(Indicator::dot().color(Color::Error))
-                                        .indicator_border_color(Some(
-                                            cx.theme().colors().status_bar_background,
-                                        ))
                                 })
                                 .when(has_api_key && !enabled, |this| {
                                     this.indicator(Indicator::dot().color(Color::Ignored))
-                                        .indicator_border_color(Some(
-                                            cx.theme().colors().status_bar_background,
-                                        ))
                                 }),
                             move |_window, cx| {
                                 Tooltip::with_meta(
@@ -279,15 +274,12 @@ impl Render for EditPredictionButton {
                         })
                         .anchor(Anchor::BottomRight)
                         .trigger(
-                            IconButton::new("openai-compatible-api-icon", IconName::AiOpenAiCompat)
-                                .shape(IconButtonShape::Square)
+                            StatusBarButton::new("openai-compatible-api-icon")
+                                .icon(IconName::AiOpenAiCompat)
                                 .tab_index(0isize)
                                 .aria_label("Edit Prediction")
                                 .when(!enabled, |this| {
                                     this.indicator(Indicator::dot().color(Color::Ignored))
-                                        .indicator_border_color(Some(
-                                            cx.theme().colors().status_bar_background,
-                                        ))
                                 }),
                         )
                         .with_handle(self.popover_menu_handle.clone()),
@@ -311,15 +303,12 @@ impl Render for EditPredictionButton {
                         })
                         .anchor(Anchor::BottomRight)
                         .trigger_with_tooltip(
-                            IconButton::new("ollama-icon", IconName::AiOllama)
-                                .shape(IconButtonShape::Square)
+                            StatusBarButton::new("ollama-icon")
+                                .icon(IconName::AiOllama)
                                 .tab_index(0isize)
                                 .aria_label("Edit Prediction")
                                 .when(!enabled, |this| {
                                     this.indicator(Indicator::dot().color(Color::Ignored))
-                                        .indicator_border_color(Some(
-                                            cx.theme().colors().status_bar_background,
-                                        ))
                                 }),
                             move |_window, cx| {
                                 let settings = all_language_settings(None, cx);
@@ -396,12 +385,11 @@ impl Render for EditPredictionButton {
                     };
 
                     return div().child(
-                        IconButton::new("zed-predict-pending-button", ep_icon)
-                            .shape(IconButtonShape::Square)
+                        StatusBarButton::new("zed-predict-pending-button")
+                            .icon(ep_icon)
                             .tab_index(0isize)
                             .aria_label("Edit Predictions")
                             .indicator(Indicator::dot().color(Color::Muted))
-                            .indicator_border_color(Some(cx.theme().colors().status_bar_background))
                             .tooltip(move |_window, cx| {
                                 Tooltip::with_meta("Edit Predictions", None, tooltip_meta, cx)
                             })
@@ -453,13 +441,12 @@ impl Render for EditPredictionButton {
                 let provider_unavailable =
                     missing_token || mercury_has_error || zed_cloud_needs_sign_in;
 
-                let icon_button = IconButton::new("zed-predict-pending-button", ep_icon)
-                    .shape(IconButtonShape::Square)
+                let icon_button = StatusBarButton::new("zed-predict-pending-button")
+                    .icon(ep_icon)
                     .tab_index(0isize)
                     .aria_label("Edit Prediction")
                     .when_some(indicator_color, |this, color| {
                         this.indicator(Indicator::dot().color(color))
-                            .indicator_border_color(Some(cx.theme().colors().status_bar_background))
                     })
                     .when(!self.popover_menu_handle.is_deployed(), |element| {
                         element.tooltip(move |_window, cx| {

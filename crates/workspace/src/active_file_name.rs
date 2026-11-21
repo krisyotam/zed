@@ -1,12 +1,15 @@
 use gpui::{
-    App, Context, Empty, EventEmitter, IntoElement, ParentElement, Render, SharedString, Window,
+    App, Context, Empty, Entity, EventEmitter, IntoElement, ParentElement, Render, SharedString,
+    Subscription, Window,
 };
+use project::Project;
 use settings::Settings;
-use ui::{Button, Tooltip, prelude::*};
+use ui::{Tooltip, prelude::*};
 use util::paths::PathStyle;
 
 use crate::{
-    HideStatusItem, StatusItemView, item::ItemHandle, workspace_settings::StatusBarSettings,
+    HideStatusItem, StatusItemView, Workspace, item::ItemHandle, status_bar::StatusBarButton,
+    workspace_settings::StatusBarSettings,
 };
 
 pub struct ActiveFileName {
@@ -40,8 +43,8 @@ impl Render for ActiveFileName {
 
         div()
             .child(
-                Button::new("active-file-name-button", project_path)
-                    .label_size(LabelSize::Small)
+                StatusBarButton::new("active-file-name-button")
+                    .label(project_path)
                     .tooltip(Tooltip::text(tooltip_text)),
             )
             .into_any_element()
@@ -73,5 +76,74 @@ impl StatusItemView for ActiveFileName {
         Some(HideStatusItem::new(|settings| {
             settings.status_bar.get_or_insert_default().show_active_file = Some(false);
         }))
+    }
+}
+
+/// The name of the project's first folder, shown as plain text the way Cursor
+/// shows the workspace name.
+pub struct ProjectName {
+    project: Entity<Project>,
+    _subscription: Subscription,
+}
+
+impl ProjectName {
+    pub fn new(workspace: &Workspace, cx: &mut Context<Self>) -> Self {
+        let project = workspace.project().clone();
+        let subscription = cx.subscribe(&project, |_, _, event, cx| {
+            if matches!(
+                event,
+                project::Event::WorktreeAdded(_)
+                    | project::Event::WorktreeRemoved(_)
+                    | project::Event::WorktreeOrderChanged
+            ) {
+                cx.notify();
+            }
+        });
+
+        Self {
+            project,
+            _subscription: subscription,
+        }
+    }
+}
+
+impl Render for ProjectName {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = self
+            .project
+            .read(cx)
+            .visible_worktrees(cx)
+            .next()
+            .and_then(|worktree| {
+                worktree
+                    .read(cx)
+                    .root_name()
+                    .file_name()
+                    .map(|name| SharedString::from(name.to_string()))
+            });
+
+        let Some(name) = name else {
+            return Empty.into_any_element();
+        };
+
+        StatusBarButton::new("project-name")
+            .label(name)
+            .into_any_element()
+    }
+}
+
+impl StatusItemView for ProjectName {
+    fn set_active_pane_item(
+        &mut self,
+        _active_pane_item: Option<&dyn ItemHandle>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+    }
+
+    fn hide_setting(&self, _: &App) -> Option<HideStatusItem> {
+        // There is no status bar setting for the project name yet; adding one
+        // needs a field in the settings crate.
+        None
     }
 }

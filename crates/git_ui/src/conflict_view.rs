@@ -16,9 +16,9 @@ use project::{
 };
 use settings::Settings;
 use std::{ops::Range, sync::Arc};
-use ui::{ButtonLike, Divider, Tooltip, prelude::*};
+use ui::{Divider, Tooltip, prelude::*};
 use util::debug_panic;
-use workspace::{HideStatusItem, StatusItemView, Workspace, item::ItemHandle};
+use workspace::{HideStatusItem, StatusBarButton, StatusItemView, Workspace, item::ItemHandle};
 use zed_actions::agent::{
     ConflictContent, ResolveConflictedFilesWithAgent, ResolveConflictsWithAgent,
 };
@@ -633,28 +633,13 @@ impl Render for MergeConflictIndicator {
         )
         .into();
 
-        let border_color = cx.theme().colors().text_accent.opacity(0.2);
-
         h_flex()
-            .h(rems_from_px(22.))
-            .rounded_sm()
-            .border_1()
-            .border_color(border_color)
             .child(
-                ButtonLike::new("update-button")
+                StatusBarButton::new("update-button")
                     .tab_index(0isize)
                     .aria_label(message.clone())
-                    .child(
-                        h_flex()
-                            .h_full()
-                            .gap_1()
-                            .child(
-                                Icon::new(IconName::GitMergeConflict)
-                                    .size(IconSize::Small)
-                                    .color(Color::Muted),
-                            )
-                            .child(Label::new(message).size(LabelSize::Small)),
-                    )
+                    .icon(IconName::GitMergeConflict)
+                    .label(message)
                     .tooltip(move |_, cx| {
                         Tooltip::with_meta(
                             tooltip_label.clone(),
@@ -668,11 +653,10 @@ impl Render for MergeConflictIndicator {
                     })),
             )
             .child(
-                div().border_l_1().border_color(border_color).child(
-                    IconButton::new("dismiss-merge-conflicts", IconName::Close)
-                        .icon_size(IconSize::XSmall)
-                        .on_click(cx.listener(Self::dismiss)),
-                ),
+                StatusBarButton::new("dismiss-merge-conflicts")
+                    .icon(IconName::Close)
+                    .aria_label("Dismiss")
+                    .on_click(cx.listener(Self::dismiss)),
             )
             .into_any_element()
     }

@@ -1,14 +1,17 @@
 use editor::{Editor, EditorEvent, MBTextSummary, MultiBufferSnapshot};
 use gpui::{App, Entity, FocusHandle, Focusable, Styled, Subscription, Task, WeakEntity};
 use settings::{RegisterSetting, Settings};
-use std::{fmt::Write, num::NonZeroU32, time::Duration};
+use std::{num::NonZeroU32, time::Duration};
 use text::{Point, Selection};
 use ui::{
-    Button, ButtonCommon, Clickable, Context, FluentBuilder, IntoElement, LabelSize, ParentElement,
-    Render, Tooltip, Window, div,
+    ButtonCommon, Clickable, Context, FluentBuilder, IntoElement, ParentElement, Render, Tooltip,
+    Window, div,
 };
 use util::paths::FILE_ROW_COLUMN_DELIMITER;
-use workspace::{HideStatusItem, StatusBarSettings, StatusItemView, Workspace, item::ItemHandle};
+use workspace::{
+    HideStatusItem, StatusBarButton, StatusBarSettings, StatusItemView, Workspace,
+    item::ItemHandle,
+};
 
 #[derive(Copy, Clone, Debug, Default, PartialOrd, PartialEq)]
 pub(crate) struct SelectionStats {
@@ -178,21 +181,23 @@ impl CursorPosition {
             // Nothing to display.
             return;
         }
-        write!(text, " (").unwrap();
-        let mut wrote_once = false;
-        for (count, name) in [selections, lines, characters].into_iter().flatten() {
-            if wrote_once {
-                write!(text, ", ").unwrap();
-            }
-            let name = if is_short_format { &name[..1] } else { name };
-            let plural_suffix = if count > 1 && !is_short_format {
-                "s"
-            } else {
-                ""
-            };
-            write!(text, "{count} {name}{plural_suffix}").unwrap();
-            wrote_once = true;
-        }
+        let parts = [selections, lines, characters]
+            .into_iter()
+            .flatten()
+            .map(|(count, name)| {
+                if is_short_format {
+                    format!("{count} {}", &name[..1])
+                } else if name == "character" {
+                    // The long format follows Cursor: "(4 selected)".
+                    format!("{count} selected")
+                } else {
+                    let plural_suffix = if count > 1 { "s" } else { "" };
+                    format!("{count} {name}{plural_suffix}")
+                }
+            })
+            .collect::<Vec<_>>();
+        text.push_str(" (");
+        text.push_str(&parts.join(", "));
         text.push(')');
     }
 
@@ -214,17 +219,22 @@ impl Render for CursorPosition {
         }
 
         div().when_some(self.position, |el, position| {
-            let mut text = format!(
-                "{}{FILE_ROW_COLUMN_DELIMITER}{}",
-                position.line, position.character,
-            );
+            let is_short_format = LineIndicatorFormat::get(None, cx) == &LineIndicatorFormat::Short;
+            let mut text = if is_short_format {
+                format!(
+                    "{}{FILE_ROW_COLUMN_DELIMITER}{}",
+                    position.line, position.character,
+                )
+            } else {
+                format!("Ln {}, Col {}", position.line, position.character)
+            };
             self.write_position(&mut text, cx);
 
             let context = self.context.clone();
 
             el.child(
-                Button::new("go-to-line-column", text)
-                    .label_size(LabelSize::Small)
+                StatusBarButton::new("go-to-line-column")
+                    .label(text)
                     .tab_index(0isize)
                     .aria_label(format!(
                         "Line {}, column {}",

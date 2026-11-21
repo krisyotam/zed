@@ -8,9 +8,12 @@ use gpui::{
 use language::Diagnostic;
 use project::project_settings::{GoToDiagnosticSeverityFilter, ProjectSettings};
 use settings::Settings;
-use ui::{Button, ButtonLike, Color, Icon, IconName, Label, Tooltip, h_flex, prelude::*};
+use ui::{Chrome, IconName, Tooltip, h_flex, prelude::*};
 use util::ResultExt;
-use workspace::{HideStatusItem, StatusItemView, ToolbarItemEvent, Workspace, item::ItemHandle};
+use workspace::{
+    HideStatusItem, StatusBarButton, StatusItemView, ToolbarItemEvent, Workspace,
+    item::ItemHandle, status_bar_icon,
+};
 
 use crate::{Deploy, IncludeWarnings, ProjectDiagnosticsEditor};
 
@@ -28,36 +31,14 @@ pub struct DiagnosticIndicator {
 
 impl Render for DiagnosticIndicator {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let indicator = h_flex().gap_2().min_w_0().overflow_x_hidden();
+        let indicator = h_flex().min_w_0().overflow_x_hidden();
         if !ProjectSettings::get_global(cx).diagnostics.button {
             return indicator.hidden();
         }
 
-        let diagnostic_indicator = match (self.summary.error_count, self.summary.warning_count) {
-            (0, 0) => h_flex().child(
-                Icon::new(IconName::Check)
-                    .size(IconSize::Small)
-                    .color(Color::Default),
-            ),
-            (error_count, warning_count) => h_flex()
-                .gap_1()
-                .when(error_count > 0, |this| {
-                    this.child(
-                        Icon::new(IconName::XCircle)
-                            .size(IconSize::Small)
-                            .color(Color::Error),
-                    )
-                    .child(Label::new(error_count.to_string()).size(LabelSize::Small))
-                })
-                .when(warning_count > 0, |this| {
-                    this.child(
-                        Icon::new(IconName::Warning)
-                            .size(IconSize::Small)
-                            .color(Color::Warning),
-                    )
-                    .child(Label::new(warning_count.to_string()).size(LabelSize::Small))
-                }),
-        };
+        let foreground = Chrome::status_bar_foreground(cx);
+        let error_count = self.summary.error_count;
+        let warning_count = self.summary.warning_count;
 
         let status = if let Some(diagnostic) = &self.current_diagnostic {
             let message = diagnostic
@@ -71,8 +52,8 @@ impl Render for DiagnosticIndicator {
                 "Next Diagnostic"
             };
             Some(
-                Button::new("diagnostic_message", SharedString::new(message))
-                    .label_size(LabelSize::Small)
+                StatusBarButton::new("diagnostic_message")
+                    .label(SharedString::new(message))
                     .truncate(true)
                     .tab_index(0isize)
                     .tooltip(move |_window, cx| {
@@ -112,8 +93,11 @@ impl Render for DiagnosticIndicator {
 
         indicator
             .child(
-                ButtonLike::new("diagnostic-indicator")
-                    .child(diagnostic_indicator)
+                StatusBarButton::new("diagnostic-indicator")
+                    .child(status_bar_icon(IconName::XCircle, foreground))
+                    .child(error_count.to_string())
+                    .child(status_bar_icon(IconName::Warning, foreground))
+                    .child(warning_count.to_string())
                     .tab_index(0isize)
                     .aria_label(diagnostics_label)
                     .tooltip(move |_window, cx| {

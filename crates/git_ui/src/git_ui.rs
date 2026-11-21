@@ -35,6 +35,7 @@ use crate::{
 
 mod askpass_modal;
 pub mod branch_diff;
+pub mod branch_status;
 pub mod branch_picker;
 mod commit_context_menu;
 mod commit_modal;

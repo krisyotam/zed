@@ -26,7 +26,7 @@ use ui::{
 };
 
 use util::{ResultExt, paths::PathExt, rel_path::RelPath};
-use workspace::{StatusItemView, ToggleWorktreeSecurity, Workspace};
+use workspace::{StatusBarButton, StatusItemView, ToggleWorktreeSecurity, Workspace};
 
 use crate::lsp_log_view;
 
@@ -1409,16 +1409,16 @@ impl Render for LspButton {
                         .ok()
                         .flatten()
                 })
-                .anchor(Anchor::BottomLeft)
+                // The button sits on the right side of the status bar.
+                .anchor(Anchor::BottomRight)
                 .with_handle(self.popover_menu_handle.clone())
                 .trigger_with_tooltip(
-                    IconButton::new("zed-lsp-tool-button", IconName::BoltOutlined)
-                        .when_some(indicator, IconButton::indicator)
-                        .icon_size(IconSize::Small)
+                    StatusBarButton::new("zed-lsp-tool-button")
+                        .icon(IconName::BoltOutlined)
+                        .when_some(indicator, StatusBarButton::indicator)
                         .tab_index(0isize)
                         .aria_label("Language Servers")
-                        .when(is_restricted, |s| s.icon_color(Color::Warning))
-                        .indicator_border_color(Some(cx.theme().colors().status_bar_background)),
+                        .when(is_restricted, |s| s.icon_color(Color::Warning.color(cx))),
                     move |_window, cx| {
                         Tooltip::with_meta("Language Servers", Some(&ToggleMenu), description, cx)
                     },

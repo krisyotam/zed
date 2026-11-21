@@ -3,7 +3,8 @@ use gpui::{App, Entity, Subscription, WeakEntity};
 use language::LineEnding;
 use ui::{Tooltip, prelude::*};
 use workspace::{
-    HideStatusItem, StatusBarSettings, StatusItemView, item::ItemHandle, item::Settings,
+    HideStatusItem, StatusBarButton, StatusBarSettings, StatusItemView, item::ItemHandle,
+    item::Settings,
 };
 
 use crate::{LineEndingSelector, Toggle};
@@ -38,8 +39,8 @@ impl Render for LineEndingIndicator {
 
         div().when_some(self.line_ending.as_ref(), |el, line_ending| {
             el.child(
-                Button::new("change-line-ending", line_ending.label())
-                    .label_size(LabelSize::Small)
+                StatusBarButton::new("change-line-ending")
+                    .label(line_ending.label())
                     .tab_index(0isize)
                     .on_click(cx.listener(|this, _, window, cx| {
                         if let Some(editor) = this.active_editor.as_ref() {
