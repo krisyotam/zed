@@ -49,7 +49,7 @@ use gpui::{
     ParentElement, Pixels, ScrollHandle, ShapedLine, SharedString, Size,
     StatefulInteractiveElement, Style, Styled, StyledText, TaskExt, TextAlign, TextRun,
     TextStyleRefinement, WeakEntity, Window, div, fill, outline, pattern_slash, point, px, quad,
-    relative, size, solid_background, transparent_black,
+    relative, size, solid_background,
 };
 use itertools::Itertools;
 use language::{
@@ -254,7 +254,9 @@ pub enum SplitSide {
 }
 
 impl EditorElement {
-    pub(crate) const SCROLLBAR_WIDTH: Pixels = ui::EDITOR_SCROLLBAR_WIDTH;
+    /// Cursor's vertical scrollbar is 14 px wide and its horizontal one 12 px tall.
+    pub(crate) const SCROLLBAR_WIDTH: Pixels = px(14.);
+    pub(crate) const HORIZONTAL_SCROLLBAR_HEIGHT: Pixels = px(12.);
 
     pub fn new(editor: &Entity<Editor>, style: EditorStyle) -> Self {
         Self {
@@ -1576,8 +1578,10 @@ impl EditorElement {
                 let crease_toggle_size = crease_toggle.layout_as_root(available_space, window, cx);
 
                 let display_row = DisplayRow(start_row.0 + ix as u32);
+                // Cursor's fold column starts two pixels after the line numbers and runs two
+                // pixels into the text, so its toggles sit that far right of the gap's centre.
                 let position = point(
-                    gutter_dimensions.width - gutter_dimensions.right_padding,
+                    gutter_dimensions.width - gutter_dimensions.right_padding + px(2.),
                     line_height * (display_row.as_f64() - scroll_position.y) as f32,
                 );
                 let centering_offset = point(
@@ -1655,6 +1659,7 @@ impl EditorElement {
         &self,
         line_height: Pixels,
         gutter_hitbox: &Hitbox,
+        gutter_dimensions: &GutterDimensions,
         display_rows: Range<DisplayRow>,
         snapshot: &EditorSnapshot,
         scroll_position: gpui::Point<ScrollOffset>,
@@ -1674,9 +1679,16 @@ impl EditorElement {
                         scroll_position,
                         line_height,
                         gutter_hitbox.bounds,
+                        gutter_dimensions,
                         hunk,
                         snapshot,
                     );
+                    // The mark is only three pixels wide; give the pointer a little more room.
+                    let hunk_bounds = hunk_bounds.extend(Edges {
+                        left: px(2.),
+                        right: px(2.),
+                        ..Default::default()
+                    });
                     *hitbox = Some(window.insert_hitbox(hunk_bounds, HitboxBehavior::BlockMouse));
                 }
             }
@@ -2669,10 +2681,10 @@ impl EditorElement {
             .ilog10()
             + 1;
 
-        let git_gutter_width = Self::gutter_strip_width(line_height)
-            + gutter_dimensions
-                .git_blame_entries_width
-                .unwrap_or_default();
+        // Git change marks sit right of the line numbers, so only blame entries come before this.
+        let git_gutter_width = gutter_dimensions
+            .git_blame_entries_width
+            .unwrap_or_default();
         let available_width = gutter_dimensions.left_padding - git_gutter_width;
 
         buffer_rows
@@ -2851,9 +2863,7 @@ impl EditorElement {
 
     fn layout_crease_toggles(
         &self,
-        rows: Range<DisplayRow>,
         row_infos: &[RowInfo],
-        active_rows: &BTreeMap<DisplayRow, LineHighlightSpec>,
         snapshot: &EditorSnapshot,
         window: &mut Window,
         cx: &mut App,
@@ -2865,16 +2875,22 @@ impl EditorElement {
         if include_fold_statuses {
             row_infos
                 .iter()
-                .enumerate()
-                .map(|(ix, info)| {
+                .map(|info| {
                     if info.expand_info.is_some() {
                         return None;
                     }
                     let row = info.multibuffer_row?;
-                    let display_row = DisplayRow(rows.start.0 + ix as u32);
-                    let active = active_rows.contains_key(&display_row);
+                    // Cursor shows unfolded toggles only while the pointer is over the gutter,
+                    // never because the cursor is on the line.
+                    let row_contains_cursor = false;
 
-                    snapshot.render_crease_toggle(row, active, self.editor.clone(), window, cx)
+                    snapshot.render_crease_toggle(
+                        row,
+                        row_contains_cursor,
+                        self.editor.clone(),
+                        window,
+                        cx,
+                    )
                 })
                 .collect()
         } else {
@@ -5218,29 +5234,23 @@ impl EditorElement {
         }
 
         let line_height = layout.position_map.line_height;
+        let gutter_dimensions = self.editor.read(cx).gutter_dimensions;
         window.paint_layer(layout.gutter_hitbox.bounds, |window| {
             for (hunk, hitbox) in &layout.display_hunks {
-                let hunk_to_paint = match hunk {
-                    DisplayDiffHunk::Folded { .. } => {
-                        let hunk_bounds = Self::diff_hunk_bounds(
-                            layout.position_map.scroll_position,
-                            line_height,
-                            layout.gutter_hitbox.bounds,
-                            hunk,
-                            &layout.position_map.snapshot,
-                        );
-                        Some((
-                            hunk_bounds,
-                            cx.theme().colors().version_control_modified,
-                            Corners::all(px(0.)),
-                            DiffHunkStatus::modified_none(),
-                        ))
-                    }
+                let (color, status, shape) = match hunk {
+                    DisplayDiffHunk::Folded { .. } => (
+                        cx.theme().colors().version_control_modified,
+                        DiffHunkStatus::modified_none(),
+                        DiffMarkShape::Hatched,
+                    ),
                     DisplayDiffHunk::Unfolded {
                         status,
                         display_row_range,
                         ..
-                    } => hitbox.as_ref().map(|hunk_hitbox| {
+                    } => {
+                        if hitbox.is_none() {
+                            continue;
+                        }
                         let color = match split_side {
                             Some(SplitSide::Left) => cx.theme().colors().version_control_deleted,
                             Some(SplitSide::Right) => cx.theme().colors().version_control_added,
@@ -5256,76 +5266,150 @@ impl EditorElement {
                                 }
                             },
                         };
-                        match status.kind {
-                            DiffHunkStatusKind::Deleted if display_row_range.is_empty() => (
-                                Bounds::new(
-                                    point(
-                                        hunk_hitbox.origin.x - hunk_hitbox.size.width,
-                                        hunk_hitbox.origin.y,
-                                    ),
-                                    size(hunk_hitbox.size.width * 2., hunk_hitbox.size.height),
-                                ),
-                                color,
-                                Corners::all(1. * line_height),
-                                *status,
-                            ),
-                            _ => (hunk_hitbox.bounds, color, Corners::all(px(0.)), *status),
-                        }
-                    }),
+                        let shape = if status.is_deleted() && display_row_range.is_empty() {
+                            DiffMarkShape::DeletedTriangle
+                        } else if split_side.is_none()
+                            && status.kind == DiffHunkStatusKind::Modified
+                        {
+                            DiffMarkShape::Hatched
+                        } else {
+                            DiffMarkShape::Solid
+                        };
+                        (color, *status, shape)
+                    }
                 };
 
-                if let Some((hunk_bounds, background_color, corner_radii, status)) = hunk_to_paint {
-                    // Flatten the background color with the editor color to prevent
-                    // elements below transparent hunks from showing through
-                    let flattened_background_color = cx
+                let hunk_bounds = Self::diff_hunk_bounds(
+                    layout.position_map.scroll_position,
+                    line_height,
+                    layout.gutter_hitbox.bounds,
+                    &gutter_dimensions,
+                    hunk,
+                    &layout.position_map.snapshot,
+                );
+
+                // Flatten the background color with the editor color to prevent
+                // elements below transparent hunks from showing through
+                let flattened_background_color = cx.theme().colors().editor_background.blend(color);
+
+                if self.diff_hunk_hollow(status, cx) {
+                    let flattened_unstaged_background_color = cx
                         .theme()
                         .colors()
                         .editor_background
-                        .blend(background_color);
+                        .blend(color.opacity(0.3));
 
-                    if !self.diff_hunk_hollow(status, cx) {
-                        window.paint_quad(quad(
+                    match shape {
+                        DiffMarkShape::DeletedTriangle => Self::paint_deleted_diff_mark(
                             hunk_bounds,
-                            corner_radii,
-                            flattened_background_color,
-                            Edges::default(),
-                            transparent_black(),
-                            BorderStyle::default(),
-                        ));
-                    } else {
-                        let flattened_unstaged_background_color = cx
-                            .theme()
-                            .colors()
-                            .editor_background
-                            .blend(background_color.opacity(0.3));
-
-                        window.paint_quad(quad(
-                            hunk_bounds,
-                            corner_radii,
                             flattened_unstaged_background_color,
-                            Edges::all(px(1.0)),
+                            window,
+                        ),
+                        DiffMarkShape::Solid | DiffMarkShape::Hatched => {
+                            window.paint_quad(quad(
+                                hunk_bounds,
+                                Corners::all(px(0.)),
+                                flattened_unstaged_background_color,
+                                Edges::all(px(1.0)),
+                                flattened_background_color,
+                                BorderStyle::Solid,
+                            ));
+                        }
+                    }
+                } else {
+                    match shape {
+                        DiffMarkShape::Solid => {
+                            window.paint_quad(fill(hunk_bounds, flattened_background_color));
+                        }
+                        DiffMarkShape::Hatched => Self::paint_hatched_diff_mark(
+                            hunk_bounds,
+                            line_height,
                             flattened_background_color,
-                            BorderStyle::Solid,
-                        ));
+                            window,
+                        ),
+                        DiffMarkShape::DeletedTriangle => Self::paint_deleted_diff_mark(
+                            hunk_bounds,
+                            flattened_background_color,
+                            window,
+                        ),
                     }
                 }
             }
         });
     }
 
-    fn gutter_strip_width(line_height: Pixels) -> Pixels {
-        (0.275 * line_height).floor()
+    /// Cursor draws modified lines as a diagonal hatch three pixels wide: every pixel row lights
+    /// two of the three columns, the unlit column steps one to the left per row, and the pattern
+    /// restarts at the top of each line.
+    fn paint_hatched_diff_mark(
+        bounds: Bounds<Pixels>,
+        line_height: Pixels,
+        color: Hsla,
+        window: &mut Window,
+    ) {
+        const UNLIT_COLUMN_BY_PHASE: [usize; 3] = [0, 2, 1];
+        let row_count = f32::from(bounds.size.height).round().max(0.) as usize;
+        let rows_per_line = (f32::from(line_height).round() as usize).max(1);
+
+        for column in 0..UNLIT_COLUMN_BY_PHASE.len() {
+            let mut lit_run_start: Option<usize> = None;
+            for row in 0..=row_count {
+                let lit = row < row_count
+                    && UNLIT_COLUMN_BY_PHASE[(row % rows_per_line) % UNLIT_COLUMN_BY_PHASE.len()]
+                        != column;
+                match (lit, lit_run_start) {
+                    (true, None) => lit_run_start = Some(row),
+                    (false, Some(start)) => {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(
+                                    bounds.origin.x + px(column as f32),
+                                    bounds.origin.y + px(start as f32),
+                                ),
+                                size(px(1.), px((row - start) as f32)),
+                            ),
+                            color,
+                        ));
+                        lit_run_start = None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// A right-pointing triangle on the boundary where lines were deleted.
+    fn paint_deleted_diff_mark(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+        let column_count = f32::from(bounds.size.width).round().max(0.) as usize;
+        for column in 0..column_count {
+            let inset = px(column as f32);
+            let height = bounds.size.height - inset * 2.;
+            if height <= Pixels::ZERO {
+                break;
+            }
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(bounds.origin.x + inset, bounds.origin.y + inset),
+                    size(px(1.), height),
+                ),
+                color,
+            ));
+        }
     }
 
     fn diff_hunk_bounds(
         scroll_position: gpui::Point<ScrollOffset>,
         line_height: Pixels,
         gutter_bounds: Bounds<Pixels>,
+        gutter_dimensions: &GutterDimensions,
         hunk: &DisplayDiffHunk,
         snapshot: &EditorSnapshot,
     ) -> Bounds<Pixels> {
         let scroll_top = scroll_position.y * ScrollPixelOffset::from(line_height);
-        let gutter_strip_width = Self::gutter_strip_width(line_height);
+        // The mark sits in the fold column, just right of the line numbers.
+        let mark_x = gutter_dimensions.width - gutter_dimensions.right_padding
+            + GutterDimensions::DIFF_MARK_OFFSET;
+        let mark_width = GutterDimensions::DIFF_MARK_WIDTH;
 
         match hunk {
             DisplayDiffHunk::Folded { display_row, .. } => {
@@ -5333,8 +5417,8 @@ impl EditorElement {
                     - scroll_top)
                     .into();
                 let end_y = start_y + line_height;
-                let highlight_origin = gutter_bounds.origin + point(px(0.), start_y);
-                let highlight_size = size(gutter_strip_width, end_y - start_y);
+                let highlight_origin = gutter_bounds.origin + point(mark_x, start_y);
+                let highlight_size = size(mark_width, end_y - start_y);
                 Bounds::new(highlight_origin, highlight_size)
             }
             DisplayDiffHunk::Unfolded {
@@ -5345,15 +5429,16 @@ impl EditorElement {
                 if status.is_deleted() && display_row_range.is_empty() {
                     let row = display_row_range.start;
 
-                    let offset = ScrollPixelOffset::from(line_height / 2.);
-                    let start_y =
-                        (row.as_f64() * ScrollPixelOffset::from(line_height) - offset - scroll_top)
-                            .into();
-                    let end_y = start_y + line_height;
+                    // A triangle one pixel wider than the bar and twice as tall, centred on the
+                    // boundary between the lines around the deletion.
+                    let triangle_width = mark_width + px(1.);
+                    let triangle_height = triangle_width * 2.;
+                    let start_y = Pixels::from(
+                        row.as_f64() * ScrollPixelOffset::from(line_height) - scroll_top,
+                    ) - triangle_height / 2.;
 
-                    let width = (0.35 * line_height).floor();
-                    let highlight_origin = gutter_bounds.origin + point(px(0.), start_y);
-                    let highlight_size = size(width, end_y - start_y);
+                    let highlight_origin = gutter_bounds.origin + point(mark_x, start_y);
+                    let highlight_size = size(triangle_width, triangle_height);
                     Bounds::new(highlight_origin, highlight_size)
                 } else {
                     let start_row = display_row_range.start;
@@ -5386,8 +5471,8 @@ impl EditorElement {
                             - scroll_top,
                     );
 
-                    let highlight_origin = gutter_bounds.origin + point(px(0.), start_y);
-                    let highlight_size = size(gutter_strip_width, end_y - start_y);
+                    let highlight_origin = gutter_bounds.origin + point(mark_x, start_y);
+                    let highlight_size = size(mark_width, end_y - start_y);
                     Bounds::new(highlight_origin, highlight_size)
                 }
             }
@@ -5768,29 +5853,12 @@ impl EditorElement {
         for (scrollbar_layout, axis) in scrollbars_layout.iter_scrollbars() {
             let hitbox = &scrollbar_layout.hitbox;
             if scrollbars_layout.visible {
-                let scrollbar_edges = match axis {
-                    ScrollbarAxis::Horizontal => Edges {
-                        top: Pixels::ZERO,
-                        right: Pixels::ZERO,
-                        bottom: Pixels::ZERO,
-                        left: Pixels::ZERO,
-                    },
-                    ScrollbarAxis::Vertical => Edges {
-                        top: Pixels::ZERO,
-                        right: Pixels::ZERO,
-                        bottom: Pixels::ZERO,
-                        left: ScrollbarLayout::BORDER_WIDTH,
-                    },
-                };
-
+                // Track and thumb are flat, without the border Zed draws on their left edge, so
+                // the thumb's fill covers the whole track width as in Cursor.
                 window.paint_layer(hitbox.bounds, |window| {
-                    window.paint_quad(quad(
+                    window.paint_quad(fill(
                         hitbox.bounds,
-                        Corners::default(),
                         cx.theme().colors().scrollbar_track_background,
-                        scrollbar_edges,
-                        cx.theme().colors().scrollbar_track_border,
-                        BorderStyle::Solid,
                     ));
 
                     if axis == ScrollbarAxis::Vertical {
@@ -5820,14 +5888,7 @@ impl EditorElement {
                                 cx.theme().colors().scrollbar_thumb_background
                             }
                         };
-                        window.paint_quad(quad(
-                            thumb_bounds,
-                            Corners::default(),
-                            scrollbar_thumb_color,
-                            scrollbar_edges,
-                            cx.theme().colors().scrollbar_thumb_border,
-                            BorderStyle::Solid,
-                        ));
+                        window.paint_quad(fill(thumb_bounds, scrollbar_thumb_color));
 
                         if any_scrollbar_dragged {
                             window.set_window_cursor_style(CursorStyle::Arrow);
@@ -5992,13 +6053,15 @@ impl EditorElement {
         if !EditorSettings::get_global(cx).scrollbar.cursors || layout.cursors.len() > LIMIT {
             return vec![];
         }
+        // Cursor draws the caret's line in the overview ruler at about 70% of its colour,
+        // under the thumb.
         let cursor_ranges = layout
             .cursors
             .iter()
             .map(|(point, color)| ColoredRange {
                 start: point.row(),
                 end: point.row(),
-                color: *color,
+                color: color.opacity(0.7),
             })
             .collect_vec();
         scrollbar_layout.marker_quads_for_ranges(cursor_ranges, None)
@@ -6056,6 +6119,7 @@ impl EditorElement {
                                         if end_display_row != start_display_row {
                                             end_display_row.0 -= 1;
                                         }
+                                        // Cursor's overview ruler shows git changes at 60%.
                                         let color = match &hunk.status().kind {
                                             DiffHunkStatusKind::Added => {
                                                 theme.colors().version_control_added
@@ -6066,7 +6130,8 @@ impl EditorElement {
                                             DiffHunkStatusKind::Deleted => {
                                                 theme.colors().version_control_deleted
                                             }
-                                        };
+                                        }
+                                        .opacity(0.6);
                                         ColoredRange {
                                             start: start_display_row,
                                             end: end_display_row,
@@ -6095,7 +6160,8 @@ impl EditorElement {
                                     || (is_text_highlights && scrollbar_settings.selected_text)
                                     || (is_symbol_occurrences && scrollbar_settings.selected_symbol)
                                 {
-                                    let mut color = theme.status().info;
+                                    // Cursor marks matches and occurrences in neutral ink, not a hue.
+                                    let mut color = theme.colors().text.opacity(0.5);
                                     if is_symbol_occurrences {
                                         color.fade_out(0.5);
                                     }
@@ -6650,6 +6716,13 @@ impl EditorElement {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DiffMarkShape {
+    Solid,
+    Hatched,
+    DeletedTriangle,
+}
+
 struct Gutter<'a> {
     line_height: Pixels,
     range: Range<DisplayRow>,
@@ -6720,10 +6793,12 @@ impl Gutter<'_> {
             AvailableSpace::Definite(self.line_height),
         );
         let indicator_size = button.layout_as_root(available_space, window, cx);
-        let git_gutter_width = EditorElement::gutter_strip_width(self.line_height)
-            + self.dimensions.git_blame_entries_width.unwrap_or_default();
+        let git_blame_width = self.dimensions.git_blame_entries_width.unwrap_or_default();
 
-        let x = git_gutter_width + px(2.);
+        // Centred in the glyph margin; wider indicators start at its left edge.
+        let x = git_blame_width
+            + ((GutterDimensions::GLYPH_MARGIN_WIDTH - indicator_size.width) / 2.)
+                .max(Pixels::ZERO);
 
         let mut y = Pixels::from(
             (row.as_f64() - self.scroll_position.y) * ScrollPixelOffset::from(self.line_height),
@@ -8649,16 +8724,9 @@ impl Element for EditorElement {
                             )
                         });
 
-                    let mut crease_toggles =
-                        window.with_element_namespace("crease_toggles", |window| {
-                            self.layout_crease_toggles(
-                                start_row..end_row,
-                                &row_infos,
-                                &active_rows,
-                                &snapshot,
-                                window,
-                                cx,
-                            )
+                    let mut crease_toggles = window
+                        .with_element_namespace("crease_toggles", |window| {
+                            self.layout_crease_toggles(&row_infos, &snapshot, window, cx)
                         });
                     let crease_trailers =
                         window.with_element_namespace("crease_trailers", |window| {
@@ -8673,6 +8741,7 @@ impl Element for EditorElement {
                     let display_hunks = self.layout_gutter_diff_hunks(
                         line_height,
                         &gutter_hitbox,
+                        &gutter_dimensions,
                         start_row..end_row,
                         &snapshot,
                         scroll_position,
@@ -9294,10 +9363,9 @@ impl Element for EditorElement {
                         );
                     }
 
-                    let git_gutter_width = Self::gutter_strip_width(line_height)
-                        + gutter_dimensions
-                            .git_blame_entries_width
-                            .unwrap_or_default();
+                    let git_gutter_width = gutter_dimensions
+                        .git_blame_entries_width
+                        .unwrap_or_default();
                     let available_width = gutter_dimensions.left_padding - git_gutter_width;
 
                     let max_line_number_length = self
@@ -9897,7 +9965,7 @@ impl EditorScrollbars {
                     // The horizontal viewport size differs from the space available for the
                     // horizontal scrollbar, so we have to manually stitch it together here.
                     editor_bounds.size.width - right_margin,
-                    scrollbar_width,
+                    scrollbar_width.min(EditorElement::HORIZONTAL_SCROLLBAR_HEIGHT),
                 ),
             ),
             ScrollbarAxis::Vertical => Bounds::from_anchor_and_size(
@@ -10134,9 +10202,20 @@ impl ScrollbarLayout {
             max: Pixels,
         }
         let (x_range, height_limit) = if let Some(column) = column {
-            let column_width = ((self.hitbox.size.width - Self::BORDER_WIDTH) / 3.0).floor();
-            let start = Self::BORDER_WIDTH + (column as f32 * column_width);
-            let end = start + column_width;
+            // Cursor's overview ruler: a one pixel gap, then left and right lanes of a third of
+            // the rest rounded down, and a middle lane taking what is left (4, 5 and 4 at 14 px).
+            let lanes_width = self.hitbox.size.width - Self::BORDER_WIDTH;
+            let side_lane_width = (lanes_width / 3.0).floor();
+            let middle_lane_width = lanes_width - side_lane_width * 2.0;
+            let (start, lane_width) = match column {
+                0 => (Self::BORDER_WIDTH, side_lane_width),
+                1 => (Self::BORDER_WIDTH + side_lane_width, middle_lane_width),
+                _ => (
+                    Self::BORDER_WIDTH + side_lane_width + middle_lane_width,
+                    side_lane_width,
+                ),
+            };
+            let end = start + lane_width;
             (
                 Range { start, end },
                 MinMax {

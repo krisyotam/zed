@@ -1252,6 +1252,15 @@ pub struct GutterDimensions {
 }
 
 impl GutterDimensions {
+    /// The empty column at the gutter's left edge where breakpoints, runnables and bookmarks go.
+    pub const GLYPH_MARGIN_WIDTH: Pixels = px(19.);
+    /// The column after the line numbers holding the fold toggles and the git change marks.
+    /// It includes `margin`, so the text starts where it ends.
+    pub const FOLD_COLUMN_WIDTH: Pixels = px(26.);
+    /// Distance from the right edge of the line numbers to the left edge of a git change mark.
+    pub const DIFF_MARK_OFFSET: Pixels = px(5.);
+    pub const DIFF_MARK_WIDTH: Pixels = px(3.);
+
     fn default_with_margin(font_id: FontId, font_size: Pixels, cx: &App) -> Self {
         Self {
             margin: Self::default_gutter_margin(font_id, font_size, cx),
@@ -11627,8 +11636,10 @@ impl EditorSnapshot {
                 // only resizing the gutter on files with > 10**min_line_number_digits lines.
                 let min_width_for_number_on_gutter =
                     ch_advance * gutter_settings.min_line_number_digits as f32;
+                // Whole pixels, so the fold column and the text after it start on a pixel edge.
                 self.max_line_number_width(style, window)
                     .max(min_width_for_number_on_gutter)
+                    .round()
             } else {
                 0.0.into()
             };
@@ -11652,39 +11663,48 @@ impl EditorSnapshot {
                     });
 
             let is_singleton = self.buffer_snapshot().is_singleton();
+            let margin = GutterDimensions::default_gutter_margin(font_id, font_size, cx);
 
             let left_padding = git_blame_entries_width.unwrap_or(Pixels::ZERO)
                 + if !is_singleton {
                     ch_width * 4.0
                 // runnables, breakpoints and bookmarks are shown in the same place
                 // if all three are there only the runnable is shown
-                } else if show_runnables || show_breakpoints || show_bookmarks {
-                    ch_width * 3.0
-                } else if show_git_gutter && show_line_numbers {
-                    ch_width * 2.0
-                } else if show_git_gutter || show_line_numbers {
-                    ch_width
+                } else if show_runnables || show_breakpoints || show_bookmarks || show_line_numbers
+                {
+                    GutterDimensions::GLYPH_MARGIN_WIDTH
                 } else {
                     px(0.)
                 };
 
             let shows_folds = is_singleton && gutter_settings.folds;
 
-            let right_padding = if shows_folds && show_line_numbers {
-                ch_width * 4.0
-            } else if shows_folds || (!is_singleton && show_line_numbers) {
+            let right_padding = if shows_folds {
+                (GutterDimensions::FOLD_COLUMN_WIDTH - margin).max(Pixels::ZERO)
+            } else if !is_singleton && show_line_numbers {
                 ch_width * 3.0
             } else if show_line_numbers {
                 ch_width
             } else {
                 px(0.)
             };
+            // The git change marks sit right of the line numbers, so leave room for one there
+            // even when neither line numbers nor fold toggles are shown.
+            let right_padding = if show_git_gutter {
+                right_padding.max(
+                    (GutterDimensions::DIFF_MARK_OFFSET + GutterDimensions::DIFF_MARK_WIDTH * 2.0
+                        - margin)
+                        .max(Pixels::ZERO),
+                )
+            } else {
+                right_padding
+            };
 
             GutterDimensions {
                 left_padding,
                 right_padding,
                 width: line_gutter_width + left_padding + right_padding,
-                margin: GutterDimensions::default_gutter_margin(font_id, font_size, cx),
+                margin,
                 git_blame_entries_width,
             }
         } else if self.offset_content {
