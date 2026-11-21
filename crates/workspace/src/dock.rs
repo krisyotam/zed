@@ -1152,7 +1152,8 @@ impl Dock {
     }
 
     /// The row of view buttons at the top of the left dock: one per panel docked
-    /// here, then project search and extensions, which open in the center.
+    /// here, with project search after the first panel and extensions at the end
+    /// (both open in the center), which gives files, search, source control.
     fn render_view_switcher(&self, window: &Window, cx: &Context<Self>) -> Div {
         let icon_size = IconSize::Custom(rems(Chrome::ICON_SIZE / window.rem_size()));
         let panel_buttons = self
@@ -1181,6 +1182,8 @@ impl Dock {
                 )
             })
             .collect::<Vec<_>>();
+        let mut panel_buttons = panel_buttons.into_iter();
+        let first_panel_button = panel_buttons.next();
 
         let search_action = crate::DeploySearch::default();
         let extensions_action = zed_actions::Extensions::default();
@@ -1191,7 +1194,7 @@ impl Dock {
             .h(VIEW_SWITCHER_HEIGHT)
             .justify_center()
             .bg(cx.theme().colors().panel_background)
-            .children(panel_buttons)
+            .children(first_panel_button)
             .child(
                 view_switcher_button(
                     "view-switcher-search",
@@ -1208,6 +1211,7 @@ impl Dock {
                     window.dispatch_action(search_action.boxed_clone(), cx)
                 }),
             )
+            .children(panel_buttons)
             .child(
                 view_switcher_button(
                     "view-switcher-extensions",
