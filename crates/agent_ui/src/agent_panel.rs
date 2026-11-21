@@ -6031,7 +6031,7 @@ impl AgentPanel {
         let tab = h_flex()
             .h_full()
             .min_w_0()
-            .flex_shrink()
+            .flex_shrink_1()
             .pl(px(10.))
             .bg(cx.theme().colors().editor_background)
             .child(tab_icon)

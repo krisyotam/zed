@@ -284,7 +284,7 @@ impl CosmicTextSystemState {
 
         let cosmic_features = cosmic_font_features(features)?;
 
-        let mut loaded_font_ids = SmallVec::new();
+        let mut loaded_font_ids: SmallVec<[FontId; 4]> = SmallVec::new();
         for (font_id, postscript_name) in families {
             let font = self
                 .font_system

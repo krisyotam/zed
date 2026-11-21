@@ -4394,7 +4394,7 @@ impl ThreadView {
             .child(
                 h_flex()
                     .min_w_0()
-                    .flex_shrink()
+                    .flex_shrink_1()
                     .gap(px(2.))
                     .overflow_hidden()
                     .children(self.profile_selector.clone())
