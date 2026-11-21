@@ -244,7 +244,9 @@ def convert(name, appearance, theme):
         "version_control.conflict_marker.ours": c["merge.currentContentBackground"],
         "version_control.conflict_marker.theirs": c["merge.incomingContentBackground"],
         **status("conflict", warning),
-        **status("created", c["gitDecoration.addedResourceForeground"]),
+        # Zed colors untracked files with "created"; Cursor gives untracked its own
+        # color and that is the common case in a file tree.
+        **status("created", c["gitDecoration.untrackedResourceForeground"]),
         **status("deleted", c["gitDecoration.deletedResourceForeground"]),
         **status("error", error),
         **status("hidden", faint),
@@ -253,7 +255,7 @@ def convert(name, appearance, theme):
         **status("info", accent),
         **status("modified", c["gitDecoration.modifiedResourceForeground"]),
         **status("predictive", faint),
-        **status("renamed", c["gitDecoration.untrackedResourceForeground"]),
+        **status("renamed", c["gitDecoration.addedResourceForeground"]),
         **status("success", added),
         **status("unreachable", muted),
         **status("warning", warning),
