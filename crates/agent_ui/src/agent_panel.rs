@@ -1,14 +1,4 @@
-use std::{
-    cell::Cell,
-    fmt,
-    path::PathBuf,
-    rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{cell::Cell, fmt, path::PathBuf, rc::Rc, sync::Arc, time::Duration};
 
 use acp_thread::{AcpThread, AcpThreadEvent, MentionUri, ThreadStatus, line_range_suffix};
 use agent::{ContextServerRegistry, SharedThread, ThreadStore};
@@ -55,16 +45,13 @@ use crate::{
     conversation_view::{
         AcpThreadViewEvent, RootThreadUpdated, ThreadView, reset_fast_mode_warnings,
     },
-    ui::{AgentNotification, AgentNotificationEvent, EndTrialUpsell},
+    ui::{AgentNotification, AgentNotificationEvent},
 };
 use agent_settings::AgentSettings;
-use ai_onboarding::AgentPanelOnboarding;
 use anyhow::{Context as _, Result, anyhow};
 #[cfg(feature = "audio")]
 use audio::{Audio, Sound};
 use chrono::{DateTime, Utc};
-use client::UserStore;
-use cloud_api_types::Plan;
 use collections::HashMap;
 use editor::{Editor, MultiBuffer};
 use extension_host::ExtensionStore;
@@ -91,8 +78,8 @@ use terminal_view::{TerminalView, terminal_panel::TerminalPanel};
 use text::OffsetRangeExt;
 use theme_settings::ThemeSettings;
 use ui::{
-    ContextMenu, ContextMenuEntry, GradientFade, IconButton, KeyBinding, PopoverMenu,
-    PopoverMenuHandle, ProjectEmptyState, Tab, Tooltip, prelude::*, utils::WithRemSize,
+    ButtonLike, Chrome, ContextMenu, ContextMenuEntry, IconButton, KeyBinding, PopoverMenu,
+    PopoverMenuHandle, ProjectEmptyState, Tooltip, prelude::*, utils::WithRemSize,
 };
 use util::ResultExt as _;
 use workspace::{
@@ -481,14 +468,7 @@ pub fn init(cx: &mut App) {
                     window.dispatch_action(workspace::RestoreBanner.boxed_clone(), cx);
                     window.refresh();
                 })
-                .register_action(|workspace, _: &ResetTrialUpsell, _window, cx| {
-                    if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
-                        panel.update(cx, |panel, _| {
-                            panel
-                                .new_user_onboarding_upsell_dismissed
-                                .store(false, Ordering::Release);
-                        });
-                    }
+                .register_action(|_workspace, _: &ResetTrialUpsell, _window, cx| {
                     OnboardingUpsell::set_dismissed(false, cx);
                 })
                 .register_action(|_workspace, _: &ResetTrialEndUpsell, _window, cx| {
@@ -1154,7 +1134,6 @@ pub struct AgentPanel {
     workspace: WeakEntity<Workspace>,
     /// Workspace id is used as a database key
     workspace_id: Option<WorkspaceId>,
-    user_store: Entity<UserStore>,
     project: Entity<Project>,
     fs: Arc<dyn Fs>,
     language_registry: Arc<LanguageRegistry>,
@@ -1168,14 +1147,11 @@ pub struct AgentPanel {
     retained_threads: HashMap<ThreadId, Entity<ConversationView>>,
     terminals: HashMap<TerminalId, AgentTerminal>,
     pending_terminal_spawn: Option<TerminalId>,
-    new_thread_menu_handle: PopoverMenuHandle<ContextMenu>,
     agent_panel_menu_handle: PopoverMenuHandle<ContextMenu>,
     _extension_subscription: Option<Subscription>,
     _project_subscription: Subscription,
     zoomed: bool,
     pending_serialization: Option<Task<Result<()>>>,
-    new_user_onboarding: Entity<AgentPanelOnboarding>,
-    new_user_onboarding_upsell_dismissed: AtomicBool,
     selected_agent: Agent,
     _thread_view_subscription: Option<Subscription>,
     _active_thread_focus_subscription: Option<Subscription>,
@@ -1484,10 +1460,8 @@ impl AgentPanel {
 
     pub(crate) fn new(workspace: &Workspace, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let fs = workspace.app_state().fs.clone();
-        let user_store = workspace.app_state().user_store.clone();
         let project = workspace.project();
         let language_registry = project.read(cx).languages().clone();
-        let client = workspace.client().clone();
         let workspace_id = workspace.database_id();
         let workspace = workspace.weak_handle();
 
@@ -1497,22 +1471,6 @@ impl AgentPanel {
         let thread_store = ThreadStore::global(cx);
 
         let base_view = BaseView::Uninitialized;
-
-        let weak_panel = cx.entity().downgrade();
-        let onboarding = cx.new(|cx| {
-            AgentPanelOnboarding::new(
-                user_store.clone(),
-                client,
-                move |_window, cx| {
-                    weak_panel
-                        .update(cx, |panel, cx| {
-                            panel.dismiss_ai_onboarding(cx);
-                        })
-                        .ok();
-                },
-                cx,
-            )
-        });
 
         // Subscribe to extension events to sync agent servers when extensions change
         let extension_subscription = ExtensionStore::try_global(cx).map(|store| {
@@ -1559,7 +1517,6 @@ impl AgentPanel {
             base_view,
             last_created_entry_kind: AgentPanelEntryKind::Thread,
             workspace,
-            user_store,
             project: project.clone(),
             fs: fs.clone(),
             language_registry,
@@ -1570,19 +1527,16 @@ impl AgentPanel {
             retained_threads: HashMap::default(),
             terminals: HashMap::default(),
             pending_terminal_spawn: None,
-            new_thread_menu_handle: PopoverMenuHandle::default(),
             agent_panel_menu_handle: PopoverMenuHandle::default(),
 
             _extension_subscription: extension_subscription,
             _project_subscription,
             zoomed: false,
             pending_serialization: None,
-            new_user_onboarding: onboarding,
             thread_store,
             selected_agent: Agent::default(),
             _thread_view_subscription: None,
             _active_thread_focus_subscription: None,
-            new_user_onboarding_upsell_dismissed: AtomicBool::new(OnboardingUpsell::dismissed(cx)),
             _base_view_observation: None,
             _draft_editor_observation: None,
             _active_draft_reclaim_observation: None,
@@ -3569,7 +3523,9 @@ impl AgentPanel {
             return;
         }
 
-        self.new_thread_menu_handle.toggle(window, cx);
+        // New-thread choices live in the panel's "more" menu.
+        window.focus(&self.focus_handle, cx);
+        self.agent_panel_menu_handle.toggle(window, cx);
     }
 
     pub fn increase_font_size(
@@ -5327,7 +5283,17 @@ impl AgentPanel {
     }
 
     fn render_title_view(&self, window: &mut Window, cx: &Context<Self>) -> AnyElement {
-        let content = match self.visible_surface() {
+        let title_text = |text: SharedString| {
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(Chrome::TEXT_SIZE)
+                .text_color(cx.theme().colors().text)
+                .child(text)
+        };
+        let show_title_edit = self.should_show_title_edit(window, cx);
+
+        match self.visible_surface() {
             VisibleSurface::AgentThread(conversation_view) => {
                 let server_view_ref = conversation_view.read(cx);
                 let native_thread = server_view_ref.as_native_thread(cx);
@@ -5337,93 +5303,105 @@ impl AgentPanel {
                 let title_generation_error = native_thread
                     .as_ref()
                     .and_then(|thread| thread.read(cx).title_generation_error());
+                let title = server_view_ref.title(cx);
 
-                if let Some(title_editor) = server_view_ref
+                let Some(title_editor) = server_view_ref
                     .root_thread_view()
                     .map(|r| r.read(cx).title_editor.clone())
-                {
-                    if is_generating_title {
-                        Label::new(server_view_ref.title(cx))
-                            .color(Color::Muted)
-                            .truncate()
-                            .with_animation(
-                                "generating_title",
-                                Animation::new(Duration::from_secs(2))
-                                    .repeat()
-                                    .with_easing(pulsating_between(0.4, 0.8)),
-                                |label, delta| label.alpha(delta),
-                            )
-                            .into_any_element()
-                    } else {
-                        let editable_title = div()
-                            .flex_1()
-                            .on_action({
-                                let conversation_view = conversation_view.downgrade();
-                                move |_: &menu::Confirm, window, cx| {
-                                    if let Some(conversation_view) = conversation_view.upgrade() {
-                                        conversation_view
-                                            .read(cx)
-                                            .activation_focus_handle(cx)
-                                            .focus(window, cx);
-                                    }
-                                }
-                            })
-                            .on_action({
-                                let conversation_view = conversation_view.downgrade();
-                                move |_: &editor::actions::Cancel, window, cx| {
-                                    if let Some(conversation_view) = conversation_view.upgrade() {
-                                        conversation_view
-                                            .read(cx)
-                                            .activation_focus_handle(cx)
-                                            .focus(window, cx);
-                                    }
-                                }
-                            })
-                            .child(title_editor);
+                else {
+                    return title_text(title).into_any_element();
+                };
 
-                        if let Some(title_generation_error) = title_generation_error {
-                            h_flex()
-                                .w_full()
-                                .gap_1()
-                                .child(editable_title)
-                                .child(
-                                    IconButton::new("retry-thread-title", IconName::XCircle)
-                                        .icon_color(Color::Error)
-                                        .icon_size(IconSize::Small)
-                                        .tooltip(move |_window, cx| {
-                                            Tooltip::with_meta(
-                                                "Title generation failed. Click to retry.",
-                                                None,
-                                                title_generation_error.clone(),
-                                                cx,
-                                            )
-                                        })
-                                        .on_click({
-                                            let conversation_view = conversation_view.clone();
-                                            let workspace = self.workspace.clone();
-                                            move |_event, _window, cx| {
-                                                Self::handle_regenerate_thread_title(
-                                                    conversation_view.clone(),
-                                                    workspace.clone(),
-                                                    cx,
-                                                );
-                                            }
-                                        }),
-                                )
-                                .into_any_element()
-                        } else {
-                            editable_title.w_full().into_any_element()
-                        }
-                    }
-                } else {
-                    Label::new(conversation_view.read(cx).title(cx))
-                        .color(Color::Muted)
-                        .truncate()
-                        .into_any_element()
+                if is_generating_title {
+                    return title_text(title)
+                        .with_animation(
+                            "generating_title",
+                            Animation::new(Duration::from_secs(2))
+                                .repeat()
+                                .with_easing(pulsating_between(0.4, 0.8)),
+                            |label, delta| label.opacity(delta),
+                        )
+                        .into_any_element();
+                }
+
+                if title_editor.read(cx).is_focused(window) {
+                    return div()
+                        .key_context("TitleEditor")
+                        .w(px(200.))
+                        .min_w_0()
+                        .text_size(Chrome::TEXT_SIZE)
+                        .on_action({
+                            let conversation_view = conversation_view.downgrade();
+                            move |_: &menu::Confirm, window, cx| {
+                                if let Some(conversation_view) = conversation_view.upgrade() {
+                                    conversation_view
+                                        .read(cx)
+                                        .activation_focus_handle(cx)
+                                        .focus(window, cx);
+                                }
+                            }
+                        })
+                        .on_action({
+                            let conversation_view = conversation_view.downgrade();
+                            move |_: &editor::actions::Cancel, window, cx| {
+                                if let Some(conversation_view) = conversation_view.upgrade() {
+                                    conversation_view
+                                        .read(cx)
+                                        .activation_focus_handle(cx)
+                                        .focus(window, cx);
+                                }
+                            }
+                        })
+                        .child(title_editor)
+                        .into_any_element();
+                }
+
+                let title_label = title_text(title)
+                    .id("thread-title")
+                    .cursor_text()
+                    .when(show_title_edit, |this| {
+                        this.tooltip(Tooltip::text("Rename Thread"))
+                    })
+                    .on_click(cx.listener(move |_this, _, window, cx| {
+                        title_editor.focus_handle(cx).focus(window, cx);
+                        cx.notify();
+                    }));
+
+                match title_generation_error {
+                    Some(title_generation_error) => h_flex()
+                        .min_w_0()
+                        .gap_1()
+                        .child(title_label)
+                        .child(
+                            IconButton::new("retry-thread-title", IconName::XCircle)
+                                .icon_color(Color::Error)
+                                .icon_size(IconSize::Small)
+                                .tooltip(move |_window, cx| {
+                                    Tooltip::with_meta(
+                                        "Title generation failed. Click to retry.",
+                                        None,
+                                        title_generation_error.clone(),
+                                        cx,
+                                    )
+                                })
+                                .on_click({
+                                    let conversation_view = conversation_view.clone();
+                                    let workspace = self.workspace.clone();
+                                    move |_event, _window, cx| {
+                                        Self::handle_regenerate_thread_title(
+                                            conversation_view.clone(),
+                                            workspace.clone(),
+                                            cx,
+                                        );
+                                    }
+                                }),
+                        )
+                        .into_any_element(),
+                    None => title_label.into_any_element(),
                 }
             }
             VisibleSurface::Terminal(_) => {
-                if let Some((terminal_id, title_editor, title)) =
+                let Some((terminal_id, title_editor, title)) =
                     self.active_terminal_id().and_then(|terminal_id| {
                         self.terminals.get(&terminal_id).map(|terminal| {
                             (
@@ -5433,76 +5411,40 @@ impl AgentPanel {
                             )
                         })
                     })
-                {
-                    if let Some(title_editor) = title_editor {
-                        div()
-                            .flex_1()
-                            .on_action(cx.listener(move |this, _: &menu::Confirm, window, cx| {
+                else {
+                    return title_text("Terminal".into()).into_any_element();
+                };
+
+                match title_editor {
+                    Some(title_editor) => div()
+                        .key_context("TitleEditor")
+                        .w(px(200.))
+                        .min_w_0()
+                        .text_size(Chrome::TEXT_SIZE)
+                        .on_action(cx.listener(move |this, _: &menu::Confirm, window, cx| {
+                            this.stop_editing_terminal_title(terminal_id, true, window, cx);
+                        }))
+                        .on_action(cx.listener(
+                            move |this, _: &editor::actions::Cancel, window, cx| {
                                 this.stop_editing_terminal_title(terminal_id, true, window, cx);
-                            }))
-                            .on_action(cx.listener(
-                                move |this, _: &editor::actions::Cancel, window, cx| {
-                                    this.stop_editing_terminal_title(terminal_id, true, window, cx);
-                                },
-                            ))
-                            .child(title_editor)
-                            .into_any_element()
-                    } else {
-                        div()
-                            .id("terminal-title")
-                            .flex_1()
-                            .cursor_text()
-                            .overflow_x_scroll()
-                            .child(Label::new(title).color(Color::Muted).single_line())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.edit_terminal_title(terminal_id, window, cx);
-                            }))
-                            .into_any_element()
-                    }
-                } else {
-                    Label::new("Terminal").into_any_element()
+                            },
+                        ))
+                        .child(title_editor)
+                        .into_any_element(),
+                    None => title_text(title)
+                        .id("terminal-title")
+                        .cursor_text()
+                        .when(show_title_edit, |this| {
+                            this.tooltip(Tooltip::text("Rename Terminal"))
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.edit_terminal_title(terminal_id, window, cx);
+                        }))
+                        .into_any_element(),
                 }
             }
-
-            VisibleSurface::Uninitialized => Label::new("Agent").truncate().into_any_element(),
-        };
-
-        let toolbar_bg = cx.theme().colors().tab_bar_background;
-        let gradient_overlay = GradientFade::new(toolbar_bg, toolbar_bg, toolbar_bg)
-            .width(px(64.0))
-            .right(px(0.0))
-            .gradient_stop(0.75);
-        // The fade gradient renders as a visible patch on transparent windows
-        // (the title already truncates).
-        let opaque_window =
-            cx.theme().window_background_appearance() == gpui::WindowBackgroundAppearance::Opaque;
-
-        h_flex()
-            .key_context("TitleEditor")
-            .group("title_editor")
-            .flex_grow_1()
-            .w_full()
-            .min_w_0()
-            .max_w_full()
-            .overflow_x_hidden()
-            .child(content)
-            .when(self.should_show_title_edit(window, cx), |this| {
-                this.when(opaque_window, |this| this.child(gradient_overlay))
-                    .child(
-                        h_flex()
-                            .visible_on_hover("title_editor")
-                            .absolute()
-                            .right_0()
-                            .h_full()
-                            .bg(cx.theme().colors().tab_bar_background)
-                            .child(
-                                IconButton::new("edit_tile", IconName::Pencil)
-                                    .icon_size(IconSize::Small)
-                                    .tooltip(Tooltip::text("Edit Thread Title")),
-                            ),
-                    )
-            })
-            .into_any()
+            VisibleSurface::Uninitialized => title_text("New Agent".into()).into_any_element(),
+        }
     }
 
     fn show_no_thread_summary_model_toast(workspace: Entity<Workspace>, cx: &mut App) {
@@ -5542,7 +5484,7 @@ impl AgentPanel {
 
     fn render_panel_options_menu(
         &self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let focus_handle = self.focus_handle(cx);
@@ -5557,6 +5499,8 @@ impl AgentPanel {
             _ => focus_handle.clone(),
         };
         let showing_terminal = matches!(self.visible_surface(), VisibleSurface::Terminal(_));
+        let can_create_entries = self.has_open_project(cx);
+        let supports_terminal = self.supports_terminal(cx);
 
         let conversation_view = match &self.base_view {
             BaseView::AgentThread { conversation_view } => Some(conversation_view.clone()),
@@ -5586,6 +5530,16 @@ impl AgentPanel {
             .active_conversation_view()
             .is_some_and(|conversation_view| conversation_view.read(cx).supports_logout());
 
+        let has_sandbox_status = self
+            .active_conversation_view()
+            .and_then(|conversation_view| conversation_view.read(cx).root_thread_view())
+            .and_then(|thread_view| {
+                thread_view.update(cx, |thread_view, cx| thread_view.render_sandbox_status(cx))
+            })
+            .is_some();
+
+        let is_full_screen = self.is_zoomed(window, cx);
+
         let project_agents_md_path = project_agents_md_path(&self.project, true, cx);
 
         let global_agents_md_loaded = UserAgentsMd::global(cx)
@@ -5593,26 +5547,27 @@ impl AgentPanel {
             .is_some();
 
         let workspace = self.workspace.clone();
+        let new_thread_entries =
+            self.new_thread_menu_entries(showing_terminal, supports_terminal, cx);
 
         PopoverMenu::new("agent-options-menu")
             .trigger_with_tooltip(
-                IconButton::new("agent-options-menu", IconName::Ellipsis)
-                    .icon_size(IconSize::Small),
+                Self::header_icon_button("agent-options-menu", IconName::Ellipsis, window, cx),
                 move |_window, cx| {
-                    Tooltip::for_action_in(
-                        "Toggle Agent Menu",
-                        &ToggleOptionsMenu,
-                        &focus_handle,
-                        cx,
-                    )
+                    Tooltip::for_action_in("More Actions", &ToggleOptionsMenu, &focus_handle, cx)
                 },
             )
             .anchor(Anchor::TopRight)
             .with_handle(self.agent_panel_menu_handle.clone())
             .menu({
                 move |window, cx| {
-                    Some(ContextMenu::build(window, cx, |mut menu, _window, cx| {
+                    let new_thread_entries = new_thread_entries.clone();
+                    Some(ContextMenu::build(window, cx, |mut menu, window, cx| {
                         menu = menu.context(menu_action_context.clone());
+
+                        if can_create_entries {
+                            menu = new_thread_entries(menu, window, cx).separator();
+                        }
 
                         if has_thread_messages {
                             menu = menu.header("Current Thread");
@@ -5736,9 +5691,28 @@ impl AgentPanel {
                                 .action("Profiles", Box::new(ManageProfiles::default()));
                         }
 
+                        menu = menu.action("Settings", Box::new(OpenSettings));
+
+                        if has_sandbox_status {
+                            menu = menu.action(
+                                "Sandbox Settings",
+                                Box::new(zed_actions::OpenSettingsAt {
+                                    path: zed_actions::AGENT_SANDBOX_SETTINGS_PATH.to_string(),
+                                    target: None,
+                                }),
+                            );
+                        }
+
                         menu = menu
-                            .action("Settings", Box::new(OpenSettings))
                             .separator()
+                            .action(
+                                if is_full_screen {
+                                    "Disable Full Screen"
+                                } else {
+                                    "Enable Full Screen"
+                                },
+                                Box::new(ToggleZoom),
+                            )
                             .action("Toggle Threads Sidebar", Box::new(ToggleWorkspaceSidebar));
 
                         if has_auth_methods || supports_logout {
@@ -5755,6 +5729,190 @@ impl AgentPanel {
                     }))
                 }
             })
+    }
+
+    /// The "New Thread With" section of the panel's menu: the Zed agent, a
+    /// terminal, every external agent from `agent_servers` and the registry,
+    /// and a link to add more agents.
+    fn new_thread_menu_entries(
+        &self,
+        showing_terminal: bool,
+        supports_terminal: bool,
+        cx: &mut Context<Self>,
+    ) -> Rc<dyn Fn(ContextMenu, &mut Window, &mut Context<ContextMenu>) -> ContextMenu> {
+        let selected_agent = self.selected_agent.clone();
+        let is_agent_selected = move |agent: Agent| selected_agent == agent;
+
+        let workspace = self.workspace.clone();
+        let is_via_collab = workspace
+            .update(cx, |workspace, cx| {
+                workspace.project().read(cx).is_via_collab()
+            })
+            .unwrap_or_default();
+
+        let agent_server_store = self.project.read(cx).agent_server_store().clone();
+
+        Rc::new(
+            move |menu: ContextMenu, _window: &mut Window, cx: &mut Context<ContextMenu>| {
+                menu.header("New Thread With")
+                    .item(
+                        ContextMenuEntry::new("Zed Agent")
+                            .when(
+                                !showing_terminal && is_agent_selected(Agent::NativeAgent),
+                                |this| this.action(Box::new(NewThread)),
+                            )
+                            .icon(IconName::ZedAgent)
+                            .icon_color(Color::Muted)
+                            .handler({
+                                let workspace = workspace.clone();
+                                move |window, cx| {
+                                    if let Some(workspace) = workspace.upgrade() {
+                                        workspace.update(cx, |workspace, cx| {
+                                            if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
+                                                panel.update(cx, |panel, cx| {
+                                                    panel.selected_agent = Agent::NativeAgent;
+                                                    panel.activate_new_thread(
+                                                        true,
+                                                        AgentThreadSource::AgentPanel,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }
+                                        });
+                                    }
+                                }
+                            }),
+                    )
+                    .when(supports_terminal, |menu| {
+                        menu.item(
+                            ContextMenuEntry::new("Terminal")
+                                .when(showing_terminal, |this| this.action(Box::new(NewThread)))
+                                .when(!showing_terminal, |this| {
+                                    this.action(Box::new(NewTerminalThread))
+                                })
+                                .icon(IconName::Terminal)
+                                .icon_color(Color::Muted)
+                                .handler({
+                                    let workspace = workspace.clone();
+                                    move |window, cx| {
+                                        if let Some(workspace) = workspace.upgrade() {
+                                            workspace.update(cx, |workspace, cx| {
+                                                if let Some(panel) =
+                                                    workspace.panel::<AgentPanel>(cx)
+                                                {
+                                                    panel.update(cx, |panel, cx| {
+                                                        panel.new_terminal(
+                                                            Some(workspace),
+                                                            AgentThreadSource::AgentPanel,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            });
+                                        }
+                                    }
+                                }),
+                        )
+                    })
+                    .map(|mut menu| {
+                        let agent_server_store = agent_server_store.read(cx);
+                        let registry_store = project::AgentRegistryStore::try_global(cx);
+                        let registry_store_ref = registry_store.as_ref().map(|s| s.read(cx));
+
+                        struct AgentMenuItem {
+                            id: AgentId,
+                            display_name: SharedString,
+                        }
+
+                        let agent_items = agent_server_store
+                            .external_agents()
+                            .map(|agent_id| {
+                                let display_name = agent_server_store
+                                    .agent_display_name(agent_id)
+                                    .or_else(|| {
+                                        registry_store_ref
+                                            .as_ref()
+                                            .and_then(|store| store.agent(agent_id))
+                                            .map(|a| a.name().clone())
+                                    })
+                                    .unwrap_or_else(|| agent_id.0.clone());
+                                AgentMenuItem {
+                                    id: agent_id.clone(),
+                                    display_name,
+                                }
+                            })
+                            .sorted_unstable_by_key(|e| e.display_name.to_lowercase())
+                            .collect::<Vec<_>>();
+
+                        for item in &agent_items {
+                            let mut entry = ContextMenuEntry::new(item.display_name.clone());
+
+                            let icon_path = agent_server_store.agent_icon(&item.id).or_else(|| {
+                                registry_store_ref
+                                    .as_ref()
+                                    .and_then(|store| store.agent(&item.id))
+                                    .and_then(|a| a.icon_path().cloned())
+                            });
+
+                            if let Some(icon_path) = icon_path {
+                                entry = entry.custom_icon_svg(icon_path);
+                            } else {
+                                entry = entry.icon(IconName::Sparkle);
+                            }
+
+                            entry = entry
+                                .when(
+                                    !showing_terminal
+                                        && is_agent_selected(Agent::Custom {
+                                            id: item.id.clone(),
+                                        }),
+                                    |this| this.action(Box::new(NewThread)),
+                                )
+                                .icon_color(Color::Muted)
+                                .disabled(is_via_collab)
+                                .handler({
+                                    let workspace = workspace.clone();
+                                    let agent_id = item.id.clone();
+                                    move |window, cx| {
+                                        if let Some(workspace) = workspace.upgrade() {
+                                            workspace.update(cx, |workspace, cx| {
+                                                if let Some(panel) =
+                                                    workspace.panel::<AgentPanel>(cx)
+                                                {
+                                                    panel.update(cx, |panel, cx| {
+                                                        panel.new_external_agent_thread(
+                                                            &NewExternalAgentThread {
+                                                                agent: agent_id.clone(),
+                                                            },
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            });
+                                        }
+                                    }
+                                });
+
+                            menu = menu.item(entry);
+                        }
+
+                        menu
+                    })
+                    .item(
+                        ContextMenuEntry::new("Add More Agents")
+                            .icon(IconName::Plus)
+                            .icon_color(Color::Muted)
+                            .handler({
+                                move |window, cx| {
+                                    window.dispatch_action(Box::new(zed_actions::AcpRegistry), cx)
+                                }
+                            }),
+                    )
+            },
+        )
     }
 
     fn render_no_project_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5775,255 +5933,52 @@ impl AgentPanel {
         })
     }
 
+    /// A 22 px square header button with a 16 px icon, like the buttons beside
+    /// editor tabs.
+    fn header_icon_button(
+        id: &'static str,
+        icon: IconName,
+        window: &Window,
+        cx: &App,
+    ) -> ButtonLike {
+        ButtonLike::new(id)
+            .size(ButtonSize::None)
+            .width(Chrome::ICON_BUTTON_SIZE)
+            .height(Chrome::ICON_BUTTON_SIZE.into())
+            .child(
+                Icon::new(icon)
+                    .size(crate::ui::icon_size_px(Chrome::ICON_SIZE, window))
+                    .color(Color::Custom(Chrome::title_bar_foreground(cx))),
+            )
+    }
+
     fn render_toolbar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let agent_server_store = self.project.read(cx).agent_server_store().clone();
-
         let focus_handle = self.focus_handle(cx);
-
         let can_create_entries = self.has_open_project(cx);
-        let supports_terminal = self.supports_terminal(cx);
         let showing_terminal = matches!(self.visible_surface(), VisibleSurface::Terminal(_));
-
-        let (selected_agent_custom_icon, selected_agent_label) = if showing_terminal {
-            (None, SharedString::from("Terminal"))
-        } else if let Agent::Custom { id, .. } = &self.selected_agent {
-            let store = agent_server_store.read(cx);
-            let icon = store.agent_icon(&id);
-
-            let label = store
-                .agent_display_name(&id)
-                .unwrap_or_else(|| self.selected_agent.label());
-            (icon, label)
-        } else {
-            (None, self.selected_agent.label())
-        };
-
-        let new_thread_menu_builder: Rc<
-            dyn Fn(&mut Window, &mut App) -> Option<Entity<ContextMenu>>,
-        > = {
-            let selected_agent = self.selected_agent.clone();
-            let is_agent_selected = move |agent: Agent| selected_agent == agent;
-
-            let workspace = self.workspace.clone();
-            let is_via_collab = workspace
-                .update(cx, |workspace, cx| {
-                    workspace.project().read(cx).is_via_collab()
-                })
-                .unwrap_or_default();
-
-            let focus_handle = focus_handle.clone();
-            let agent_server_store = agent_server_store;
-
-            Rc::new(move |window, cx| {
-                Some(ContextMenu::build(window, cx, |menu, _window, cx| {
-                    menu.context(focus_handle.clone())
-                        .item(
-                            ContextMenuEntry::new("Zed Agent")
-                                .when(
-                                    !showing_terminal && is_agent_selected(Agent::NativeAgent),
-                                    |this| this.action(Box::new(NewThread)),
-                                )
-                                .icon(IconName::ZedAgent)
-                                .icon_color(Color::Muted)
-                                .handler({
-                                    let workspace = workspace.clone();
-                                    move |window, cx| {
-                                        if let Some(workspace) = workspace.upgrade() {
-                                            workspace.update(cx, |workspace, cx| {
-                                                if let Some(panel) =
-                                                    workspace.panel::<AgentPanel>(cx)
-                                                {
-                                                    panel.update(cx, |panel, cx| {
-                                                        panel.selected_agent = Agent::NativeAgent;
-                                                        panel.activate_new_thread(
-                                                            true,
-                                                            AgentThreadSource::AgentPanel,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }
-                                            });
-                                        }
-                                    }
-                                }),
-                        )
-                        .when(supports_terminal, |menu| {
-                            menu.item(
-                                ContextMenuEntry::new("Terminal")
-                                    .when(showing_terminal, |this| this.action(Box::new(NewThread)))
-                                    .when(!showing_terminal, |this| {
-                                        this.action(Box::new(NewTerminalThread))
-                                    })
-                                    .icon(IconName::Terminal)
-                                    .icon_color(Color::Muted)
-                                    .handler({
-                                        let workspace = workspace.clone();
-                                        move |window, cx| {
-                                            if let Some(workspace) = workspace.upgrade() {
-                                                workspace.update(cx, |workspace, cx| {
-                                                    if let Some(panel) =
-                                                        workspace.panel::<AgentPanel>(cx)
-                                                    {
-                                                        panel.update(cx, |panel, cx| {
-                                                            panel.new_terminal(
-                                                                Some(workspace),
-                                                                AgentThreadSource::AgentPanel,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }
-                                                });
-                                            }
-                                        }
-                                    }),
-                            )
-                        })
-                        .map(|mut menu| {
-                            let agent_server_store = agent_server_store.read(cx);
-                            let registry_store = project::AgentRegistryStore::try_global(cx);
-                            let registry_store_ref = registry_store.as_ref().map(|s| s.read(cx));
-
-                            struct AgentMenuItem {
-                                id: AgentId,
-                                display_name: SharedString,
-                            }
-
-                            let agent_items = agent_server_store
-                                .external_agents()
-                                .map(|agent_id| {
-                                    let display_name = agent_server_store
-                                        .agent_display_name(agent_id)
-                                        .or_else(|| {
-                                            registry_store_ref
-                                                .as_ref()
-                                                .and_then(|store| store.agent(agent_id))
-                                                .map(|a| a.name().clone())
-                                        })
-                                        .unwrap_or_else(|| agent_id.0.clone());
-                                    AgentMenuItem {
-                                        id: agent_id.clone(),
-                                        display_name,
-                                    }
-                                })
-                                .sorted_unstable_by_key(|e| e.display_name.to_lowercase())
-                                .collect::<Vec<_>>();
-
-                            if !agent_items.is_empty() {
-                                menu = menu.separator().header("External Agents");
-                            }
-                            for item in &agent_items {
-                                let mut entry = ContextMenuEntry::new(item.display_name.clone());
-
-                                let icon_path =
-                                    agent_server_store.agent_icon(&item.id).or_else(|| {
-                                        registry_store_ref
-                                            .as_ref()
-                                            .and_then(|store| store.agent(&item.id))
-                                            .and_then(|a| a.icon_path().cloned())
-                                    });
-
-                                if let Some(icon_path) = icon_path {
-                                    entry = entry.custom_icon_svg(icon_path);
-                                } else {
-                                    entry = entry.icon(IconName::Sparkle);
-                                }
-
-                                entry = entry
-                                    .when(
-                                        !showing_terminal
-                                            && is_agent_selected(Agent::Custom {
-                                                id: item.id.clone(),
-                                            }),
-                                        |this| this.action(Box::new(NewThread)),
-                                    )
-                                    .icon_color(Color::Muted)
-                                    .disabled(is_via_collab)
-                                    .handler({
-                                        let workspace = workspace.clone();
-                                        let agent_id = item.id.clone();
-                                        move |window, cx| {
-                                            if let Some(workspace) = workspace.upgrade() {
-                                                workspace.update(cx, |workspace, cx| {
-                                                    if let Some(panel) =
-                                                        workspace.panel::<AgentPanel>(cx)
-                                                    {
-                                                        panel.update(cx, |panel, cx| {
-                                                            panel.new_external_agent_thread(
-                                                                &NewExternalAgentThread {
-                                                                    agent: agent_id.clone(),
-                                                                },
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }
-                                                });
-                                            }
-                                        }
-                                    });
-
-                                menu = menu.item(entry);
-                            }
-
-                            menu
-                        })
-                        .separator()
-                        .item(
-                            ContextMenuEntry::new("Add More Agents")
-                                .icon(IconName::Plus)
-                                .icon_color(Color::Muted)
-                                .handler({
-                                    move |window, cx| {
-                                        window
-                                            .dispatch_action(Box::new(zed_actions::AcpRegistry), cx)
-                                    }
-                                }),
-                        )
-                }))
-            })
-        };
 
         let is_thread_loading = self
             .active_conversation_view()
             .map(|thread| thread.read(cx).is_loading())
             .unwrap_or(false);
 
-        let has_custom_icon = selected_agent_custom_icon.is_some();
-        let selected_agent_builtin_icon = if showing_terminal {
-            Some(IconName::Terminal)
+        let is_empty_thread = !matches!(self.base_view, BaseView::Terminal { .. })
+            && !self.active_thread_has_messages(cx);
+
+        let ink = cx.theme().colors().text;
+
+        let tab_icon = Icon::new(if showing_terminal {
+            IconName::Terminal
         } else {
-            self.selected_agent.icon()
-        };
-        let selected_agent_label_for_tooltip = selected_agent_label.clone();
+            IconName::Chat
+        })
+        .size(crate::ui::icon_size_px(Chrome::ICON_SIZE, window))
+        .color(Color::Custom(ink));
 
-        let selected_agent = div()
-            .id("selected_agent_icon")
-            .px_0p5()
-            .when_some(selected_agent_custom_icon, |this, icon_path| {
-                this.child(
-                    Icon::from_external_svg(icon_path)
-                        .color(Color::Muted)
-                        .size(IconSize::Small),
-                )
-            })
-            .when(!has_custom_icon, |this| {
-                this.when_some(selected_agent_builtin_icon, |this, icon| {
-                    this.child(Icon::new(icon).color(Color::Muted))
-                })
-            })
-            .tooltip(move |_, cx| {
-                Tooltip::with_meta(
-                    selected_agent_label_for_tooltip.clone(),
-                    None,
-                    "Selected Agent",
-                    cx,
-                )
-            });
-
-        let selected_agent = if is_thread_loading {
-            selected_agent
+        let tab_icon = if is_thread_loading {
+            div()
+                .flex_none()
+                .child(tab_icon)
                 .with_animation(
                     "pulsating-icon",
                     Animation::new(Duration::from_secs(1))
@@ -6033,254 +5988,115 @@ impl AgentPanel {
                 )
                 .into_any_element()
         } else {
-            selected_agent.into_any_element()
+            div().flex_none().child(tab_icon).into_any_element()
         };
 
-        enum ToolbarMode {
-            Terminal,
-            EmptyThread,
-            ActiveThread,
-        }
-
-        let mode = if matches!(self.base_view, BaseView::Terminal { .. }) {
-            ToolbarMode::Terminal
-        } else if self.active_thread_has_messages(cx) {
-            ToolbarMode::ActiveThread
+        let title = if is_empty_thread {
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(Chrome::TEXT_SIZE)
+                .text_color(ink)
+                .child("New Agent")
+                .into_any_element()
         } else {
-            ToolbarMode::EmptyThread
+            self.render_title_view(window, cx)
         };
 
-        let is_full_screen = self.is_zoomed(window, cx);
-        let (icon_id, icon_name, tooltip_text) = if is_full_screen {
-            (
-                "disable-full-screen",
-                IconName::Minimize,
-                "Disable Full Screen",
+        let close_button = ButtonLike::new("agent-panel-tab-close")
+            .size(ButtonSize::None)
+            .width(px(20.))
+            .height(px(20.).into())
+            .disabled(!can_create_entries)
+            .child(
+                Icon::new(IconName::Close)
+                    .size(crate::ui::icon_size_px(Chrome::ICON_SIZE, window))
+                    .color(Color::Custom(ink)),
             )
-        } else {
-            (
-                "enable-full-screen",
-                IconName::Maximize,
-                "Enable Full Screen",
-            )
-        };
-        let full_screen_button = IconButton::new(icon_id, icon_name)
-            .icon_size(IconSize::Small)
-            .tooltip(move |_, cx| Tooltip::for_action(tooltip_text, &ToggleZoom, cx))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.toggle_zoom(&ToggleZoom, window, cx);
+            .tooltip({
+                let focus_handle = focus_handle.clone();
+                move |_window, cx| {
+                    Tooltip::for_action_in(
+                        "Close and Start a New Thread",
+                        &NewThread,
+                        &focus_handle,
+                        cx,
+                    )
+                }
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.new_thread(&NewThread, window, cx);
             }));
 
-        let max_content_width = AgentSettings::get_global(cx).max_content_width;
+        let tab = h_flex()
+            .h_full()
+            .min_w_0()
+            .flex_shrink()
+            .pl(px(10.))
+            .bg(cx.theme().colors().editor_background)
+            .child(tab_icon)
+            .child(div().min_w_0().ml(px(6.)).child(title))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .h_full()
+                    .px(px(4.))
+                    .ml(px(4.))
+                    .child(close_button),
+            );
 
-        let base_container = h_flex()
-            .size_full()
-            .when(
-                matches!(mode, ToolbarMode::EmptyThread | ToolbarMode::ActiveThread),
-                |this| this.when_some(max_content_width, |this, max_w| this.max_w(max_w).mx_auto()),
-            )
-            .flex_none()
-            .justify_between();
+        let new_thread_button =
+            Self::header_icon_button("agent-panel-new-thread", IconName::Plus, window, cx)
+                .disabled(!can_create_entries)
+                .tooltip({
+                    let focus_handle = focus_handle.clone();
+                    move |_window, cx| {
+                        Tooltip::for_action_in("New Thread", &NewThread, &focus_handle, cx)
+                    }
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.new_thread(&NewThread, window, cx);
+                }));
 
-        let empty_thread_title = matches!(mode, ToolbarMode::EmptyThread).then(|| {
-            Label::new(format!("New {} Thread", selected_agent_label))
-                .color(Color::Muted)
-                .truncate()
-                .into_any_element()
-        });
-
-        let toolbar_content = {
-            let new_thread_menu = PopoverMenu::new("new_thread_menu")
-                .trigger_with_tooltip(
-                    IconButton::new("new_thread_menu_btn", IconName::Plus)
-                        .icon_size(IconSize::Small),
-                    {
-                        move |_window, cx| {
-                            Tooltip::for_action_in(
-                                "New Thread\u{2026}",
-                                &ToggleNewThreadMenu,
-                                &focus_handle,
-                                cx,
-                            )
-                        }
-                    },
-                )
-                .anchor(Anchor::TopRight)
-                .with_handle(self.new_thread_menu_handle.clone())
-                .menu(move |window, cx| new_thread_menu_builder(window, cx));
-
-            let sandbox_status = self
-                .active_conversation_view()
-                .and_then(|conversation_view| conversation_view.read(cx).root_thread_view())
-                .and_then(|thread_view| {
-                    thread_view.update(cx, |thread_view, cx| thread_view.render_sandbox_status(cx))
+        let history_button =
+            Self::header_icon_button("agent-panel-history", IconName::HistoryRerun, window, cx)
+                .tooltip(move |_window, cx| {
+                    Tooltip::for_action("Agent History", &ToggleWorkspaceSidebar, cx)
+                })
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(Box::new(ToggleWorkspaceSidebar), cx);
                 });
-
-            base_container
-                .child(
-                    h_flex()
-                        .relative()
-                        .h_full()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .gap(DynamicSpacing::Base04.rems(cx))
-                        .pl(DynamicSpacing::Base04.rems(cx))
-                        .child(selected_agent.into_any_element())
-                        .child(match empty_thread_title {
-                            Some(title) => title,
-                            None => self.render_title_view(window, cx),
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .px_1()
-                        .h_full()
-                        .flex_none()
-                        .gap_1()
-                        .children(sandbox_status)
-                        .when(can_create_entries, |this| this.child(new_thread_menu))
-                        .child(full_screen_button)
-                        .child(self.render_panel_options_menu(window, cx)),
-                )
-                .into_any_element()
-        };
 
         h_flex()
             .id("agent-panel-toolbar")
-            .h(Tab::container_height(cx))
+            .relative()
+            .h(Chrome::TAB_BAR_HEIGHT)
+            .w_full()
             .flex_shrink_0()
             .max_w_full()
             .bg(cx.theme().colors().tab_bar_background)
-            .border_b_1()
-            .border_color(cx.theme().colors().border)
-            .child(toolbar_content)
-    }
-
-    fn should_render_trial_end_upsell(&self, cx: &mut Context<Self>) -> bool {
-        if TrialEndUpsell::dismissed(cx) {
-            return false;
-        }
-
-        match &self.base_view {
-            BaseView::AgentThread { .. } => {
-                if LanguageModelRegistry::global(cx)
-                    .read(cx)
-                    .default_model()
-                    .is_some_and(|model| {
-                        model.provider.id() != language_model::ZED_CLOUD_PROVIDER_ID
-                    })
-                {
-                    return false;
-                }
-            }
-            BaseView::Terminal { .. } | BaseView::Uninitialized => {
-                return false;
-            }
-        }
-
-        let plan = self.user_store.read(cx).plan();
-        let has_previous_trial = self.user_store.read(cx).trial_started_at().is_some();
-
-        plan.is_some_and(|plan| plan == Plan::ZedFree) && has_previous_trial
-    }
-
-    fn dismiss_ai_onboarding(&mut self, cx: &mut Context<Self>) {
-        self.new_user_onboarding_upsell_dismissed
-            .store(true, Ordering::Release);
-        OnboardingUpsell::set_dismissed(true, cx);
-        cx.notify();
-    }
-
-    fn should_render_new_user_onboarding(&mut self, cx: &mut Context<Self>) -> bool {
-        if self
-            .new_user_onboarding_upsell_dismissed
-            .load(Ordering::Acquire)
-        {
-            return false;
-        }
-
-        let user_store = self.user_store.read(cx);
-
-        if user_store.plan().is_some_and(|plan| plan == Plan::ZedPro)
-            && user_store
-                .subscription_period()
-                .and_then(|period| period.0.checked_add_days(chrono::Days::new(1)))
-                .is_some_and(|date| date < chrono::Utc::now())
-        {
-            if !self
-                .new_user_onboarding_upsell_dismissed
-                .load(Ordering::Acquire)
-            {
-                self.dismiss_ai_onboarding(cx);
-            }
-            return false;
-        }
-
-        let has_configured_non_zed_providers = LanguageModelRegistry::read_global(cx)
-            .visible_providers()
-            .iter()
-            .any(|provider| {
-                provider.is_authenticated(cx)
-                    && provider.id() != language_model::ZED_CLOUD_PROVIDER_ID
-            });
-
-        match &self.base_view {
-            BaseView::Uninitialized | BaseView::Terminal { .. } => false,
-            BaseView::AgentThread { conversation_view } => {
-                if conversation_view.read(cx).as_native_thread(cx).is_some() {
-                    let history_is_empty = ThreadStore::global(cx).read(cx).is_empty();
-                    history_is_empty || !has_configured_non_zed_providers
-                } else {
-                    false
-                }
-            }
-        }
-    }
-
-    fn render_new_user_onboarding(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
-        if !self.should_render_new_user_onboarding(cx) {
-            return None;
-        }
-
-        Some(
-            div()
-                .bg(cx.theme().colors().editor_background)
-                .child(self.new_user_onboarding.clone()),
-        )
-    }
-
-    fn render_trial_end_upsell(
-        &self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
-        if !self.should_render_trial_end_upsell(cx) {
-            return None;
-        }
-
-        Some(
-            v_flex()
-                .absolute()
-                .inset_0()
-                .size_full()
-                .bg(cx.theme().colors().panel_background)
-                .opacity(0.85)
-                .block_mouse_except_scroll()
-                .child(EndTrialUpsell::new(Arc::new({
-                    let this = cx.entity();
-                    move |_, cx| {
-                        this.update(cx, |_this, cx| {
-                            TrialEndUpsell::set_dismissed(true, cx);
-                            cx.notify();
-                        });
-                    }
-                }))),
-        )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h_px()
+                    .bg(Chrome::divider(cx)),
+            )
+            .child(tab)
+            .child(div().flex_1().min_w_0())
+            .child(
+                h_flex()
+                    .flex_none()
+                    .h_full()
+                    .pl(px(8.))
+                    .pr(px(8.))
+                    .gap(px(2.))
+                    .child(new_thread_button)
+                    .child(history_button)
+                    .child(self.render_panel_options_menu(window, cx)),
+            )
     }
 
     fn render_drag_target(&self, cx: &Context<Self>) -> Div {
@@ -6453,7 +6269,7 @@ impl Render for AgentPanel {
             .size_full()
             .justify_between()
             .track_focus(&self.focus_handle)
-            .bg(cx.theme().colors().panel_background)
+            .bg(cx.theme().colors().editor_background)
             .on_action(cx.listener(|this, action: &NewThread, window, cx| {
                 this.new_thread(action, window, cx);
             }))
@@ -6487,7 +6303,6 @@ impl Render for AgentPanel {
                 }
             }))
             .child(self.render_toolbar(window, cx))
-            .children(self.render_new_user_onboarding(window, cx))
             .map(|parent| match self.visible_surface() {
                 VisibleSurface::Uninitialized if !self.has_open_project(cx) => {
                     parent.child(self.render_no_project_state(cx))
@@ -6524,8 +6339,7 @@ impl Render for AgentPanel {
                         .child(terminal_content)
                         .child(self.render_drag_target(cx))
                 }
-            })
-            .children(self.render_trial_end_upsell(window, cx));
+            });
 
         match self.visible_font_size() {
             WhichFontSize::AgentFont => {

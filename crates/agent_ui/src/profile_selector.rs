@@ -199,12 +199,6 @@ impl Render for ProfileSelector {
             .map(|profile| profile.name.clone())
             .unwrap_or_else(|| "Unknown".into());
 
-        let icon = if self.picker_handle.is_deployed() {
-            IconName::ChevronUp
-        } else {
-            IconName::ChevronDown
-        };
-
         // Warn when the active profile is affected by a restricted workspace:
         // either it was downgraded to `minimal`, or it still enables tools that
         // are forbidden while restricted.
@@ -212,17 +206,24 @@ impl Render for ProfileSelector {
             && (self.provider.profile_downgraded(cx)
                 || !ProfilePickerDelegate::restricted_forbidden_tools(&profile_id, cx).is_empty());
 
-        let trigger_button = Button::new("profile-selector", selected_profile)
-            .label_size(LabelSize::Small)
-            .color(Color::Muted)
-            .when(show_warning, |this| {
-                this.start_icon(
-                    Icon::new(IconName::Warning)
-                        .size(IconSize::XSmall)
-                        .color(Color::Warning),
-                )
-            })
-            .end_icon(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted));
+        let profile_icon = if show_warning {
+            IconName::Warning
+        } else if profile_id.as_str() == builtin_profiles::ASK {
+            IconName::Chat
+        } else if profile_id.as_str() == builtin_profiles::MINIMAL {
+            IconName::Dash
+        } else {
+            IconName::Sparkle
+        };
+
+        let trigger_button = crate::ui::composer_pill_trigger(
+            "profile-selector",
+            profile_icon,
+            Some(selected_profile),
+            false,
+            window,
+            cx,
+        );
 
         let tooltip: Box<dyn Fn(&mut Window, &mut App) -> AnyView> = Box::new(Tooltip::element({
             move |_window, cx| {
@@ -250,7 +251,7 @@ impl Render for ProfileSelector {
             picker,
             trigger_button,
             tooltip,
-            gpui::Anchor::BottomRight,
+            gpui::Anchor::BottomLeft,
             cx,
         )
         .with_handle(self.picker_handle.clone())

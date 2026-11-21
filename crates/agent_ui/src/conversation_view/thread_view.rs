@@ -36,14 +36,13 @@ use gpui::Stateful;
 use gpui::TaskExt;
 use heapless::Vec as ArrayVec;
 use language_model::{
-    FastModeConfirmation, LanguageModel, LanguageModelEffortLevel, LanguageModelId,
-    LanguageModelProvider, LanguageModelProviderId, LanguageModelRegistry, Speed,
+    FastModeConfirmation, LanguageModel, LanguageModelId, LanguageModelProvider,
+    LanguageModelProviderId, LanguageModelRegistry, Speed,
 };
 use notifications::status_toast::StatusToast;
 use settings::{update_settings_file, update_settings_file_with_completion};
 use ui::{
-    ButtonLike, CalloutBorderPosition, Checkbox, SpinnerLabel, SpinnerVariant, SplitButton,
-    SplitButtonStyle, Tab, ToggleState,
+    ButtonLike, CalloutBorderPosition, Checkbox, SpinnerLabel, SpinnerVariant, Tab, ToggleState,
 };
 use util::markdown::{source_position_from_fragment, split_local_url_fragment};
 use workspace::{OpenOptions, SERIALIZATION_THROTTLE_TIME};
@@ -622,8 +621,9 @@ pub struct ThreadView {
     pub _subscriptions: Vec<Subscription>,
     pub message_editor: Entity<MessageEditor>,
     pub add_context_menu_handle: PopoverMenuHandle<ContextMenu>,
-    pub thinking_effort_menu_handle: PopoverMenuHandle<ContextMenu>,
-    pub fast_mode_menu_handle: PopoverMenuHandle<ContextMenu>,
+    /// The composer's overflow menu, which holds the controls the control row
+    /// does not show: follow, thinking, effort, fast mode and agent choice.
+    pub composer_options_menu_handle: PopoverMenuHandle<ContextMenu>,
     pub project: WeakEntity<Project>,
     /// Cache + worktree snapshot for resolving paths in markdown code spans.
     /// Cloned from the parent `ConversationView` so the cache is shared and the
@@ -1035,8 +1035,7 @@ impl ThreadView {
             in_flight_prompt: None,
             message_editor,
             add_context_menu_handle: PopoverMenuHandle::default(),
-            thinking_effort_menu_handle: PopoverMenuHandle::default(),
-            fast_mode_menu_handle: PopoverMenuHandle::default(),
+            composer_options_menu_handle: PopoverMenuHandle::default(),
             project,
             code_span_resolver,
             show_external_source_prompt_warning,
@@ -4325,7 +4324,8 @@ impl ThreadView {
         }
 
         let focus_handle = self.message_editor.focus_handle(cx);
-        let editor_bg_color = cx.theme().colors().editor_background;
+        let editor_focused = focus_handle.contains_focused(window, cx);
+        let ink = cx.theme().colors().text;
 
         let editor_expanded = self.editor_expanded;
         let (expand_icon, expand_tooltip) = if editor_expanded {
@@ -4336,111 +4336,158 @@ impl ThreadView {
 
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
         let has_messages = self.list_state.item_count() > 0;
-        let fills_container = !has_messages || editor_expanded;
 
-        h_flex()
-            .py_2()
-            .bg(editor_bg_color)
-            .justify_center()
-            .on_action(cx.listener(Self::handle_message_editor_move_up))
-            .map(|this| {
-                if has_messages {
-                    this.on_action(cx.listener(Self::expand_message_editor))
-                        .border_t_1()
-                        .border_color(cx.theme().colors().border)
-                        .when(editor_expanded, |this| this.h(vh(0.8, window)))
-                } else {
-                    this.flex_1().size_full()
+        let text_area = v_flex()
+            .id("message-editor-area")
+            .relative()
+            .w_full()
+            .min_h_0()
+            .when(!has_messages, |this| this.min_h(px(100.)))
+            .when(editor_expanded, |this| this.flex_1())
+            .cursor_text()
+            .on_mouse_down(gpui::MouseButton::Left, {
+                let focus_handle = focus_handle.clone();
+                move |_, window, cx| {
+                    if !focus_handle.contains_focused(window, cx) {
+                        focus_handle.focus(window, cx);
+                    }
                 }
             })
+            .child(self.message_editor.clone())
+            .when(has_messages, |this| {
+                this.child(
+                    h_flex()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .opacity(0.5)
+                        .hover(|s| s.opacity(1.0))
+                        .child(
+                            IconButton::new("toggle-height", expand_icon)
+                                .icon_size(IconSize::Small)
+                                .icon_color(Color::Muted)
+                                .tooltip({
+                                    let focus_handle = focus_handle.clone();
+                                    move |_window, cx| {
+                                        Tooltip::for_action_in(
+                                            expand_tooltip,
+                                            &ExpandMessageEditor,
+                                            &focus_handle,
+                                            cx,
+                                        )
+                                    }
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.expand_message_editor(&ExpandMessageEditor, window, cx);
+                                })),
+                        ),
+                )
+            });
+
+        let control_row = h_flex()
+            .w_full()
+            .min_w_0()
+            .h(px(20.))
+            .flex_none()
+            .justify_between()
+            .gap_1()
+            .child(
+                h_flex()
+                    .min_w_0()
+                    .flex_shrink()
+                    .gap(px(2.))
+                    .overflow_hidden()
+                    .children(self.profile_selector.clone())
+                    .map(|this| match self.config_options_view.clone() {
+                        Some(config_view) => this.child(config_view),
+                        None => this
+                            .children(self.mode_selector.clone())
+                            .children(self.render_agent_selector(window, cx))
+                            .children(self.model_selector.clone()),
+                    }),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap(px(2.))
+                    .children(self.render_token_usage(cx))
+                    .child(self.render_composer_options_menu(window, cx))
+                    .child(self.render_add_context_button(window, cx))
+                    .child(div().ml(px(2.)).child(self.render_send_button(window, cx))),
+            );
+
+        let card = v_flex()
+            .w_full()
+            .min_w_0()
+            .when(editor_expanded, |this| this.h_full())
+            .pt(px(8.))
+            .px(px(10.))
+            .pb(px(6.))
+            .gap(px(6.))
+            .rounded(px(12.))
+            .border_1()
+            .border_color(ink.opacity(if editor_focused { 0.2 } else { 0.12 }))
+            .bg(ink.opacity(0.035))
+            .child(text_area)
+            .child(control_row);
+
+        let configure_line = self.needs_model_configuration(cx).then(|| {
+            h_flex()
+                .pt(px(8.))
+                .px(px(2.))
+                .gap(px(4.))
+                .text_size(px(13.))
+                .line_height(px(18.))
+                .child(
+                    div()
+                        .text_color(cx.theme().colors().text_muted)
+                        .child("No model is configured."),
+                )
+                .child(
+                    div()
+                        .id("configure-agent-link")
+                        .cursor_pointer()
+                        .text_color(cx.theme().colors().text_accent)
+                        .child("Configure")
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(zed_actions::agent::OpenSettings), cx);
+                        }),
+                )
+        });
+
+        h_flex()
+            .w_full()
+            .flex_none()
+            .justify_center()
+            .px(px(16.))
+            .map(|this| {
+                if has_messages {
+                    this.pt(px(8.))
+                        .pb(px(12.))
+                        .on_action(cx.listener(Self::expand_message_editor))
+                        .when(editor_expanded, |this| this.h(vh(0.8, window)))
+                } else {
+                    this.pt(px(10.))
+                }
+            })
+            .on_action(cx.listener(Self::handle_message_editor_move_up))
             .child(
                 v_flex()
                     .when_some(max_content_width, |this, max_w| this.flex_basis(max_w))
                     .when(max_content_width.is_none(), |this| this.w_full())
                     .min_w_0()
-                    .when(fills_container, |this| this.h_full())
-                    .px_2()
+                    .when(editor_expanded, |this| this.h_full())
                     .flex_shrink_1()
                     .flex_grow_0()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        v_flex()
-                            .relative()
-                            .w_full()
-                            .min_h_0()
-                            .when(fills_container, |this| this.flex_1())
-                            .pt_1()
-                            .pr_2p5()
-                            .child(self.message_editor.clone())
-                            .when(has_messages, |this| {
-                                this.child(
-                                    h_flex()
-                                        .absolute()
-                                        .top_0()
-                                        .right_0()
-                                        .opacity(0.5)
-                                        .hover(|s| s.opacity(1.0))
-                                        .child(
-                                            IconButton::new("toggle-height", expand_icon)
-                                                .icon_size(IconSize::Small)
-                                                .icon_color(Color::Muted)
-                                                .tooltip({
-                                                    move |_window, cx| {
-                                                        Tooltip::for_action_in(
-                                                            expand_tooltip,
-                                                            &ExpandMessageEditor,
-                                                            &focus_handle,
-                                                            cx,
-                                                        )
-                                                    }
-                                                })
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.expand_message_editor(
-                                                        &ExpandMessageEditor,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })),
-                                        ),
-                                )
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .flex_none()
-                            .flex_wrap()
-                            .justify_between()
-                            .child(
-                                h_flex()
-                                    .min_w_0()
-                                    .flex_wrap()
-                                    .gap_0p5()
-                                    .child(self.render_add_context_button(cx))
-                                    .child(self.render_follow_toggle(cx))
-                                    .children(self.render_fast_mode_control(cx))
-                                    .children(self.render_thinking_control(cx)),
-                            )
-                            .child(
-                                h_flex()
-                                    .min_w_0()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .children(self.render_token_usage(cx))
-                                    .children(self.profile_selector.clone())
-                                    .map(|this| match self.config_options_view.clone() {
-                                        Some(config_view) => this.child(config_view),
-                                        None => this
-                                            .children(self.mode_selector.clone())
-                                            .children(self.model_selector.clone()),
-                                    })
-                                    .child(self.render_send_button(cx)),
-                            ),
-                    ),
+                    .child(card)
+                    .children(configure_line),
             )
             .into_any()
+    }
+
+    fn needs_model_configuration(&self, cx: &App) -> bool {
+        self.as_native_thread(cx)
+            .is_some_and(|thread| thread.read(cx).model().is_none())
     }
 
     fn render_queue_steer_button(
@@ -4972,121 +5019,368 @@ impl ThreadView {
         )
     }
 
-    fn render_fast_mode_control(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.fast_mode_available(cx) {
+    fn render_composer_options_menu(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let weak_self = cx.weak_entity();
+        let menu_focus_handle = self.message_editor.focus_handle(cx);
+        let following = self.is_following(cx);
+        let follow_label: SharedString = if self.agent_id.as_ref() == agent::ZED_AGENT_ID.as_ref() {
+            format!("Follow the {}", self.agent_id).into()
+        } else {
+            format!("Follow {}", self.agent_id).into()
+        };
+
+        let thinking = self.as_native_thread(cx).and_then(|thread| {
+            let thread = thread.read(cx);
+            let model = thread.model()?;
+            if !model.supports_thinking() {
+                return None;
+            }
+            Some((
+                model.supports_disabling_thinking(),
+                thread.thinking_enabled(),
+                model.supported_effort_levels(),
+                thread.thinking_effort().cloned(),
+            ))
+        });
+
+        let fast_mode = if self.fast_mode_available(cx) {
+            self.as_native_thread(cx)
+                .map(|thread| matches!(thread.read(cx).speed(), Some(Speed::Fast)))
+        } else {
+            None
+        };
+        let fast_mode_confirmation = if fast_mode == Some(false) {
+            self.pending_fast_mode_confirmation(cx)
+        } else {
+            None
+        };
+
+        let agent_entries = self.agent_menu_entries(cx);
+        let is_via_collab = self.is_via_collab(cx);
+
+        let trigger_color = if following {
+            cx.theme().players().agent().cursor
+        } else {
+            cx.theme().colors().text.opacity(0.5)
+        };
+
+        PopoverMenu::new("composer-options-menu")
+            .trigger_with_tooltip(
+                ButtonLike::new("composer-options")
+                    .size(ButtonSize::None)
+                    .width(px(20.))
+                    .height(px(20.).into())
+                    .child(
+                        Icon::new(IconName::Ellipsis)
+                            .size(crate::ui::icon_size_px(px(16.), window))
+                            .color(Color::Custom(trigger_color)),
+                    ),
+                Tooltip::text("More Options"),
+            )
+            .anchor(gpui::Anchor::BottomRight)
+            .with_handle(self.composer_options_menu_handle.clone())
+            .offset(gpui::Point {
+                x: px(0.0),
+                y: px(-2.0),
+            })
+            .menu(move |window, cx| {
+                let weak_self = weak_self.clone();
+                let menu_focus_handle = menu_focus_handle.clone();
+                let follow_label = follow_label.clone();
+                let thinking = thinking.clone();
+                let fast_mode_confirmation = fast_mode_confirmation.clone();
+                let agent_entries = agent_entries.clone();
+
+                Some(ContextMenu::build(
+                    window,
+                    cx,
+                    move |mut menu, _window, _cx| {
+                        menu = menu.context(menu_focus_handle.clone()).toggleable_entry(
+                            follow_label.clone(),
+                            following,
+                            IconPosition::Start,
+                            Some(Follow.boxed_clone()),
+                            {
+                                let weak_self = weak_self.clone();
+                                move |window, cx| {
+                                    weak_self
+                                        .update(cx, |this, cx| this.toggle_following(window, cx))
+                                        .log_err();
+                                }
+                            },
+                        );
+
+                        if let Some((can_disable, enabled, effort_levels, selected_effort)) =
+                            thinking.clone()
+                        {
+                            menu = menu.separator().header("Thinking");
+
+                            if can_disable {
+                                menu = menu.toggleable_entry(
+                                    "Thinking Mode",
+                                    enabled,
+                                    IconPosition::Start,
+                                    Some(ToggleThinkingMode.boxed_clone()),
+                                    {
+                                        let weak_self = weak_self.clone();
+                                        move |_window, cx| {
+                                            weak_self
+                                                .update(cx, |this, cx| {
+                                                    this.toggle_thinking_and_persist(cx)
+                                                })
+                                                .log_err();
+                                        }
+                                    },
+                                );
+                            }
+
+                            if !effort_levels.is_empty() && (enabled || !can_disable) {
+                                let selected_effort = selected_effort.or_else(|| {
+                                    effort_levels
+                                        .iter()
+                                        .find(|level| level.is_default)
+                                        .map(|level| level.value.to_string())
+                                });
+
+                                for level in effort_levels {
+                                    let is_selected = selected_effort
+                                        .as_ref()
+                                        .is_some_and(|selected| level.value == *selected);
+                                    let effort = level.value.to_string();
+                                    menu = menu.toggleable_entry(
+                                        level.name.clone(),
+                                        is_selected,
+                                        IconPosition::Start,
+                                        None,
+                                        {
+                                            let weak_self = weak_self.clone();
+                                            move |_window, cx| {
+                                                let effort = effort.clone();
+                                                weak_self
+                                                    .update(cx, |this, cx| {
+                                                        this.set_thinking_effort_and_persist(
+                                                            effort, cx,
+                                                        )
+                                                    })
+                                                    .log_err();
+                                            }
+                                        },
+                                    );
+                                }
+                            }
+                        }
+
+                        if let Some(is_fast) = fast_mode {
+                            menu = menu.separator();
+                            match fast_mode_confirmation.clone() {
+                                Some((provider_id, model_id, confirmation)) if !is_fast => {
+                                    let title = confirmation.title.clone();
+                                    let message = confirmation.message.clone();
+                                    menu = menu
+                                        .custom_row(move |_window, _cx| {
+                                            div()
+                                                .max_w_72()
+                                                .child(Label::new(title.clone()))
+                                                .child(
+                                                    Label::new(message.clone()).color(Color::Muted),
+                                                )
+                                                .into_any_element()
+                                        })
+                                        .item(ContextMenuEntry::new("Enable Fast Mode").handler({
+                                            let weak_self = weak_self.clone();
+                                            move |_window, cx| {
+                                                weak_self
+                                                    .update(cx, |this, cx| {
+                                                        this.apply_fast_mode_speed(Speed::Fast, cx);
+                                                    })
+                                                    .log_err();
+                                            }
+                                        }))
+                                        .item(
+                                            ContextMenuEntry::new(
+                                                "Enable Fast Mode and Don't Show Again",
+                                            )
+                                            .handler({
+                                                let weak_self = weak_self.clone();
+                                                move |_window, cx| {
+                                                    weak_self
+                                                        .update(cx, |this, cx| {
+                                                            this.apply_fast_mode_speed(
+                                                                Speed::Fast,
+                                                                cx,
+                                                            );
+                                                        })
+                                                        .log_err();
+                                                    set_fast_mode_warning_dismissed(
+                                                        &provider_id,
+                                                        &model_id,
+                                                        cx,
+                                                    );
+                                                }
+                                            }),
+                                        );
+                                }
+                                _ => {
+                                    let new_speed = if is_fast {
+                                        Speed::Standard
+                                    } else {
+                                        Speed::Fast
+                                    };
+                                    menu = menu.toggleable_entry(
+                                        "Fast Mode",
+                                        is_fast,
+                                        IconPosition::Start,
+                                        Some(ToggleFastMode.boxed_clone()),
+                                        {
+                                            let weak_self = weak_self.clone();
+                                            move |_window, cx| {
+                                                weak_self
+                                                    .update(cx, |this, cx| {
+                                                        this.apply_fast_mode_speed(new_speed, cx);
+                                                    })
+                                                    .log_err();
+                                            }
+                                        },
+                                    );
+                                }
+                            }
+                        }
+
+                        menu = menu.separator();
+                        Self::add_agent_menu_entries(menu, &agent_entries, is_via_collab)
+                    },
+                ))
+            })
+            .into_any_element()
+    }
+
+    fn render_agent_selector(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.model_selector.is_some() || self.agent_id.as_ref() == agent::ZED_AGENT_ID.as_ref() {
             return None;
         }
 
-        let thread = self.as_native_thread(cx)?.read(cx);
-        let is_fast = matches!(thread.speed(), Some(Speed::Fast));
+        let agent_entries = self.agent_menu_entries(cx);
+        let is_via_collab = self.is_via_collab(cx);
 
-        let model_identity = thread
-            .model()
-            .map(|model| (model.provider_id(), model.id()));
+        Some(
+            PopoverMenu::new("composer-agent-selector")
+                .trigger_with_tooltip(
+                    crate::ui::composer_text_trigger(
+                        "composer-agent-selector-trigger",
+                        self.agent_display_name.clone(),
+                        None,
+                        false,
+                        window,
+                        cx,
+                    ),
+                    Tooltip::text("Start a Thread With Another Agent"),
+                )
+                .anchor(gpui::Anchor::BottomLeft)
+                .offset(gpui::Point {
+                    x: px(0.0),
+                    y: px(-2.0),
+                })
+                .menu(move |window, cx| {
+                    let agent_entries = agent_entries.clone();
+                    Some(ContextMenu::build(window, cx, move |menu, _window, _cx| {
+                        Self::add_agent_menu_entries(menu, &agent_entries, is_via_collab)
+                    }))
+                })
+                .into_any_element(),
+        )
+    }
 
-        let (tooltip_label, color, icon, new_speed) = if is_fast {
-            (
-                "Disable Fast Mode",
-                Color::Accent,
-                IconName::FastForward,
-                Speed::Standard,
-            )
-        } else {
-            (
-                "Enable Fast Mode",
-                Color::Custom(cx.theme().colors().icon_disabled.opacity(0.8)),
-                IconName::FastForwardOff,
-                Speed::Fast,
-            )
+    fn is_via_collab(&self, cx: &App) -> bool {
+        self.project
+            .upgrade()
+            .is_some_and(|project| project.read(cx).is_via_collab())
+    }
+
+    /// External agents from the user's `agent_servers` settings and the
+    /// registry, as (id, display name, icon) sorted by name.
+    fn agent_menu_entries(&self, cx: &App) -> Vec<(AgentId, SharedString, Option<SharedString>)> {
+        let Some(project_entity) = self.project.upgrade() else {
+            return Vec::new();
         };
+        let agent_server_store = project_entity.read(cx).agent_server_store().clone();
+        let agent_server_store = agent_server_store.read(cx);
+        let registry_store = project::AgentRegistryStore::try_global(cx);
+        let registry_store = registry_store.as_ref().map(|store| store.read(cx));
 
-        let focus_handle = self.message_editor.focus_handle(cx);
-
-        let pending_confirmation = (!is_fast)
-            .then(|| self.pending_fast_mode_confirmation(cx))
-            .flatten();
-
-        let icon_button = IconButton::new("fast-mode", icon)
-            .icon_size(IconSize::Small)
-            .icon_color(color);
-
-        if let Some((provider_id, model_id, confirmation)) = pending_confirmation {
-            let weak_self = cx.entity().downgrade();
-            let tooltip_focus = focus_handle;
-
-            return Some(
-                PopoverMenu::new("fast-mode-warning")
-                    .with_handle(self.fast_mode_menu_handle.clone())
-                    .trigger_with_tooltip(icon_button, move |_, cx| {
-                        Tooltip::for_action_in(tooltip_label, &ToggleFastMode, &tooltip_focus, cx)
+        let mut entries = agent_server_store
+            .external_agents()
+            .map(|agent_id| {
+                let display_name = agent_server_store
+                    .agent_display_name(agent_id)
+                    .or_else(|| {
+                        registry_store
+                            .as_ref()
+                            .and_then(|store| store.agent(agent_id))
+                            .map(|registry_agent| registry_agent.name().clone())
                     })
-                    .menu(move |window, cx| {
-                        let weak_self = weak_self.clone();
-                        let confirmation = confirmation.clone();
-                        let provider_id = provider_id.clone();
-                        let model_id = model_id.clone();
+                    .unwrap_or_else(|| agent_id.0.clone());
+                let icon_path = agent_server_store.agent_icon(agent_id).or_else(|| {
+                    registry_store
+                        .as_ref()
+                        .and_then(|store| store.agent(agent_id))
+                        .and_then(|registry_agent| registry_agent.icon_path().cloned())
+                });
+                (agent_id.clone(), display_name, icon_path)
+            })
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|(_, display_name, _)| display_name.to_lowercase());
+        entries
+    }
 
-                        Some(ContextMenu::build(window, cx, move |menu, _window, _cx| {
-                            let message = confirmation.message.clone();
-                            menu.custom_row(move |_window, _cx| {
-                                div()
-                                    .max_w_72()
-                                    .child(Label::new(confirmation.title.clone()))
-                                    .child(Label::new(message.clone()).color(Color::Muted))
-                                    .into_any_element()
-                            })
-                            .separator()
-                            .item(ContextMenuEntry::new("Enable Now").handler({
-                                let weak_self = weak_self.clone();
-                                move |_window, cx| {
-                                    weak_self
-                                        .update(cx, |this, cx| {
-                                            this.apply_fast_mode_speed(Speed::Fast, cx);
-                                        })
-                                        .log_err();
-                                }
-                            }))
-                            .item(
-                                ContextMenuEntry::new("Enable and Don't Show Again").handler({
-                                    let weak_self = weak_self.clone();
-                                    let provider_id = provider_id.clone();
-                                    let model_id = model_id;
-                                    move |_window, cx| {
-                                        weak_self
-                                            .update(cx, |this, cx| {
-                                                this.apply_fast_mode_speed(Speed::Fast, cx);
-                                            })
-                                            .log_err();
-                                        set_fast_mode_warning_dismissed(
-                                            &provider_id,
-                                            &model_id,
-                                            cx,
-                                        );
-                                    }
-                                }),
-                            )
-                        }))
-                    })
-                    .offset(gpui::Point {
-                        x: px(0.0),
-                        y: px(-2.0),
-                    })
-                    .anchor(gpui::Anchor::BottomLeft)
-                    .into_any_element(),
+    fn add_agent_menu_entries(
+        mut menu: ContextMenu,
+        agent_entries: &[(AgentId, SharedString, Option<SharedString>)],
+        is_via_collab: bool,
+    ) -> ContextMenu {
+        menu = menu.header("New Thread With").item(
+            ContextMenuEntry::new("Zed Agent")
+                .icon(IconName::ZedAgent)
+                .icon_color(Color::Muted)
+                .handler(|window, cx| {
+                    window.dispatch_action(
+                        Box::new(crate::NewExternalAgentThread {
+                            agent: agent::ZED_AGENT_ID.clone(),
+                        }),
+                        cx,
+                    );
+                }),
+        );
+
+        for (agent_id, display_name, icon_path) in agent_entries {
+            let entry = match icon_path {
+                Some(icon_path) => {
+                    ContextMenuEntry::new(display_name.clone()).custom_icon_svg(icon_path.clone())
+                }
+                None => ContextMenuEntry::new(display_name.clone()).icon(IconName::Sparkle),
+            };
+            let agent_id = agent_id.clone();
+            menu = menu.item(
+                entry
+                    .icon_color(Color::Muted)
+                    .disabled(is_via_collab)
+                    .handler(move |window, cx| {
+                        window.dispatch_action(
+                            Box::new(crate::NewExternalAgentThread {
+                                agent: agent_id.clone(),
+                            }),
+                            cx,
+                        );
+                    }),
             );
         }
 
-        let _ = model_identity;
-
-        Some(
-            icon_button
-                .tooltip(move |_, cx| {
-                    Tooltip::for_action_in(tooltip_label, &ToggleFastMode, &focus_handle, cx)
-                })
-                .on_click(cx.listener(move |this, _, _window, cx| {
-                    this.apply_fast_mode_speed(new_speed, cx);
-                }))
-                .into_any_element(),
+        menu.separator().item(
+            ContextMenuEntry::new("Add More Agents")
+                .icon(IconName::Plus)
+                .icon_color(Color::Muted)
+                .handler(|window, cx| {
+                    window.dispatch_action(Box::new(zed_actions::AcpRegistry), cx);
+                }),
         )
     }
 
@@ -5111,275 +5405,60 @@ impl ThreadView {
         Some((provider_id, model_id, confirmation))
     }
 
-    fn render_thinking_control(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let thread = self.as_native_thread(cx)?.read(cx);
-        let model = thread.model()?;
-
-        let supports_thinking = model.supports_thinking();
-        if !supports_thinking {
-            return None;
-        }
-
-        // A toggle would be dishonest for models that always think: only
-        // offer the effort selector.
-        if !model.supports_disabling_thinking() {
-            let effort_levels = model.supported_effort_levels();
-            if effort_levels.is_empty() {
-                return None;
-            }
-            return Some(
-                self.render_effort_selector(
-                    effort_levels,
-                    thread.thinking_effort().cloned(),
-                    true,
-                    cx,
-                )
-                .into_any_element(),
-            );
-        }
-
-        let thinking = thread.thinking_enabled();
-
-        let (tooltip_label, icon, color) = if thinking {
-            (
-                "Disable Thinking Mode",
-                IconName::ThinkingMode,
-                Color::Accent,
-            )
-        } else {
-            (
-                "Enable Thinking Mode",
-                IconName::ThinkingModeOff,
-                Color::Custom(cx.theme().colors().icon_disabled.opacity(0.8)),
-            )
+    fn toggle_thinking_and_persist(&mut self, cx: &mut Context<Self>) {
+        let Some(thread) = self.as_native_thread(cx) else {
+            return;
         };
+        thread.update(cx, |thread, cx| {
+            let enable_thinking = !thread.thinking_enabled();
+            thread.set_thinking_enabled(enable_thinking, cx);
 
-        let focus_handle = self.message_editor.focus_handle(cx);
-
-        let thinking_toggle = IconButton::new("thinking-mode", icon)
-            .icon_size(IconSize::Small)
-            .icon_color(color)
-            .tooltip(move |_, cx| {
-                Tooltip::for_action_in(tooltip_label, &ToggleThinkingMode, &focus_handle, cx)
-            })
-            .on_click(cx.listener(move |this, _, _window, cx| {
-                if let Some(thread) = this.as_native_thread(cx) {
-                    thread.update(cx, |thread, cx| {
-                        let enable_thinking = !thread.thinking_enabled();
-                        thread.set_thinking_enabled(enable_thinking, cx);
-
-                        let favorite_key = thread.model().map(|model| {
-                            (model.provider_id().0.to_string(), model.id().0.to_string())
-                        });
-                        let fs = thread.project().read(cx).fs().clone();
-                        update_settings_file(fs, cx, move |settings, _| {
-                            if let Some(agent) = settings.agent.as_mut() {
-                                if let Some(default_model) = agent.default_model.as_mut() {
-                                    default_model.enable_thinking = enable_thinking;
-                                }
-                                if let Some((provider_id, model_id)) = &favorite_key {
-                                    agent.update_favorite_model(
-                                        provider_id,
-                                        model_id,
-                                        |favorite| favorite.enable_thinking = enable_thinking,
-                                    );
-                                }
-                            }
-                        });
-                    });
-                }
-            }));
-
-        if model.supported_effort_levels().is_empty() {
-            return Some(thinking_toggle.into_any_element());
-        }
-
-        if !model.supported_effort_levels().is_empty() && !thinking {
-            return Some(thinking_toggle.into_any_element());
-        }
-
-        let left_btn = thinking_toggle;
-        let right_btn = self.render_effort_selector(
-            model.supported_effort_levels(),
-            thread.thinking_effort().cloned(),
-            false,
-            cx,
-        );
-
-        Some(
-            SplitButton::new(left_btn, right_btn.into_any_element())
-                .style(SplitButtonStyle::Transparent)
-                .into_any_element(),
-        )
-    }
-
-    fn render_effort_selector(
-        &self,
-        supported_effort_levels: Vec<LanguageModelEffortLevel>,
-        selected_effort: Option<String>,
-        standalone: bool,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let weak_self = cx.weak_entity();
-
-        let default_effort_level = supported_effort_levels
-            .iter()
-            .find(|effort_level| effort_level.is_default)
-            .cloned();
-
-        let selected = selected_effort.and_then(|effort| {
-            supported_effort_levels
-                .iter()
-                .find(|level| level.value == effort)
-                .cloned()
-        });
-
-        let label = selected
-            .clone()
-            .or(default_effort_level)
-            .map_or("Select Effort".into(), |effort| effort.name);
-
-        let (label_color, icon) = if self.thinking_effort_menu_handle.is_deployed() {
-            (Color::Accent, IconName::ChevronUp)
-        } else {
-            (Color::Muted, IconName::ChevronDown)
-        };
-
-        let focus_handle = self.message_editor.focus_handle(cx);
-        let show_cycle_row = supported_effort_levels.len() > 1;
-
-        let tooltip = Tooltip::element({
-            move |_, cx| {
-                let mut content = v_flex().gap_1().child(
-                    h_flex()
-                        .gap_2()
-                        .justify_between()
-                        .child(Label::new("Change Thinking Effort"))
-                        .child(KeyBinding::for_action_in(
-                            &ToggleThinkingEffortMenu,
-                            &focus_handle,
-                            cx,
-                        )),
-                );
-
-                if show_cycle_row {
-                    content = content.child(
-                        h_flex()
-                            .pt_1()
-                            .gap_2()
-                            .justify_between()
-                            .border_t_1()
-                            .border_color(cx.theme().colors().border_variant)
-                            .child(Label::new("Cycle Thinking Effort"))
-                            .child(KeyBinding::for_action_in(
-                                &CycleThinkingEffort,
-                                &focus_handle,
-                                cx,
-                            )),
-                    );
-                }
-
-                content.into_any_element()
-            }
-        });
-
-        let trigger = if standalone {
-            ButtonLike::new("effort-selector-trigger").child(
-                h_flex()
-                    .gap_1()
-                    .child(
-                        Icon::new(IconName::ThinkingMode)
-                            .size(IconSize::Small)
-                            .color(Color::Accent),
-                    )
-                    .child(Label::new(label).size(LabelSize::Small).color(label_color))
-                    .child(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted)),
-            )
-        } else {
-            ButtonLike::new_rounded_right("effort-selector-trigger")
-                .child(Label::new(label).size(LabelSize::Small).color(label_color))
-                .child(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
-        };
-
-        PopoverMenu::new("effort-selector")
-            .trigger_with_tooltip(
-                trigger.selected_style(ButtonStyle::Tinted(TintColor::Accent)),
-                tooltip,
-            )
-            .menu(move |window, cx| {
-                Some(ContextMenu::build(window, cx, |mut menu, _window, _cx| {
-                    menu = menu.header("Change Thinking Effort");
-
-                    for effort_level in supported_effort_levels.clone() {
-                        let is_selected = selected
-                            .as_ref()
-                            .is_some_and(|selected| selected.value == effort_level.value);
-                        let entry = ContextMenuEntry::new(effort_level.name)
-                            .toggleable(IconPosition::End, is_selected);
-
-                        menu.push_item(entry.handler({
-                            let effort = effort_level.value.clone();
-                            let weak_self = weak_self.clone();
-                            move |_window, cx| {
-                                let effort = effort.clone();
-                                weak_self
-                                    .update(cx, |this, cx| {
-                                        if let Some(thread) = this.as_native_thread(cx) {
-                                            thread.update(cx, |thread, cx| {
-                                                thread.set_thinking_effort(
-                                                    Some(effort.to_string()),
-                                                    cx,
-                                                );
-
-                                                let favorite_key = thread.model().map(|model| {
-                                                    (
-                                                        model.provider_id().0.to_string(),
-                                                        model.id().0.to_string(),
-                                                    )
-                                                });
-                                                let fs = thread.project().read(cx).fs().clone();
-                                                update_settings_file(fs, cx, move |settings, _| {
-                                                    if let Some(agent) = settings.agent.as_mut() {
-                                                        if let Some(default_model) =
-                                                            agent.default_model.as_mut()
-                                                        {
-                                                            default_model.effort =
-                                                                Some(effort.to_string());
-                                                        }
-                                                        if let Some((provider_id, model_id)) =
-                                                            &favorite_key
-                                                        {
-                                                            agent.update_favorite_model(
-                                                                provider_id,
-                                                                model_id,
-                                                                |favorite| {
-                                                                    favorite.effort =
-                                                                        Some(effort.to_string())
-                                                                },
-                                                            );
-                                                        }
-                                                    }
-                                                });
-                                            });
-                                        }
-                                    })
-                                    .ok();
-                            }
-                        }));
+            let favorite_key = thread
+                .model()
+                .map(|model| (model.provider_id().0.to_string(), model.id().0.to_string()));
+            let fs = thread.project().read(cx).fs().clone();
+            update_settings_file(fs, cx, move |settings, _| {
+                if let Some(agent) = settings.agent.as_mut() {
+                    if let Some(default_model) = agent.default_model.as_mut() {
+                        default_model.enable_thinking = enable_thinking;
                     }
-
-                    menu
-                }))
-            })
-            .with_handle(self.thinking_effort_menu_handle.clone())
-            .offset(gpui::Point {
-                x: px(0.0),
-                y: px(-2.0),
-            })
-            .anchor(gpui::Anchor::BottomLeft)
+                    if let Some((provider_id, model_id)) = &favorite_key {
+                        agent.update_favorite_model(provider_id, model_id, |favorite| {
+                            favorite.enable_thinking = enable_thinking
+                        });
+                    }
+                }
+            });
+        });
     }
 
-    fn render_send_button(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn set_thinking_effort_and_persist(&mut self, effort: String, cx: &mut Context<Self>) {
+        let Some(thread) = self.as_native_thread(cx) else {
+            return;
+        };
+        thread.update(cx, |thread, cx| {
+            thread.set_thinking_effort(Some(effort.clone()), cx);
+
+            let favorite_key = thread
+                .model()
+                .map(|model| (model.provider_id().0.to_string(), model.id().0.to_string()));
+            let fs = thread.project().read(cx).fs().clone();
+            update_settings_file(fs, cx, move |settings, _| {
+                if let Some(agent) = settings.agent.as_mut() {
+                    if let Some(default_model) = agent.default_model.as_mut() {
+                        default_model.effort = Some(effort.clone());
+                    }
+                    if let Some((provider_id, model_id)) = &favorite_key {
+                        agent.update_favorite_model(provider_id, model_id, |favorite| {
+                            favorite.effort = Some(effort)
+                        });
+                    }
+                }
+            });
+        });
+    }
+
+    fn render_send_button(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let message_editor = self.message_editor.read(cx);
         let is_editor_empty = message_editor.is_empty(cx);
         let focus_handle = message_editor.focus_handle(cx);
@@ -5387,88 +5466,122 @@ impl ThreadView {
         let is_generating = self.thread.read(cx).status() != ThreadStatus::Idle;
 
         if self.is_loading_contents {
-            div()
+            return div()
                 .id("loading-message-content")
-                .px_1()
+                .size(px(20.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
                 .tooltip(Tooltip::text("Loading Added Context…"))
-                .child(loading_contents_spinner(IconSize::default()))
-                .into_any_element()
-        } else if is_generating && is_editor_empty {
-            IconButton::new("stop-generation", IconName::Stop)
-                .icon_color(Color::Error)
-                .style(ButtonStyle::Tinted(TintColor::Error))
-                .tooltip(move |_window, cx| {
-                    Tooltip::for_action("Stop Generation", &editor::actions::Cancel, cx)
-                })
-                .on_click(cx.listener(|this, _event, _, cx| this.cancel_generation(cx)))
-                .into_any_element()
-        } else {
-            let send_icon = if is_generating {
-                IconName::QueueMessage
-            } else {
-                IconName::Send
-            };
-            IconButton::new("send-message", send_icon)
-                .style(ButtonStyle::Filled)
-                .map(|this| {
-                    if is_editor_empty && !is_generating {
-                        this.disabled(true).icon_color(Color::Muted)
-                    } else {
-                        this.icon_color(Color::Accent)
-                    }
-                })
-                .tooltip(move |_window, cx| {
-                    if is_editor_empty && !is_generating {
-                        Tooltip::for_action("Type to Send", &Chat, cx)
-                    } else if is_generating {
-                        let focus_handle = focus_handle.clone();
-
-                        Tooltip::element(move |_window, cx| {
-                            v_flex()
-                                .gap_1()
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .justify_between()
-                                        .child(Label::new("Queue and Send"))
-                                        .child(KeyBinding::for_action_in(&Chat, &focus_handle, cx)),
-                                )
-                                .child(
-                                    h_flex()
-                                        .pt_1()
-                                        .gap_2()
-                                        .justify_between()
-                                        .border_t_1()
-                                        .border_color(cx.theme().colors().border_variant)
-                                        .child(Label::new("Send Immediately"))
-                                        .child(KeyBinding::for_action_in(
-                                            &SendImmediately,
-                                            &focus_handle,
-                                            cx,
-                                        )),
-                                )
-                                .into_any_element()
-                        })(_window, cx)
-                    } else {
-                        Tooltip::for_action("Send Message", &Chat, cx)
-                    }
-                })
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.send(window, cx);
-                }))
-                .into_any_element()
+                .child(loading_contents_spinner(IconSize::Small))
+                .into_any_element();
         }
+
+        let ink = cx.theme().colors().text;
+        let pane_background = cx.theme().colors().editor_background;
+        let is_stop = is_generating && is_editor_empty;
+        let is_disabled = is_editor_empty && !is_generating;
+        let icon = if is_stop {
+            IconName::Stop
+        } else if is_generating {
+            IconName::QueueMessage
+        } else {
+            IconName::ArrowUp
+        };
+
+        div()
+            .id(if is_stop {
+                "stop-generation"
+            } else {
+                "send-message"
+            })
+            .size(px(20.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .bg(ink.opacity(0.66))
+            .when(is_disabled, |this| this.opacity(0.6))
+            .when(!is_disabled, |this| {
+                this.cursor_pointer()
+                    .hover(|style| style.bg(ink.opacity(0.8)))
+            })
+            .child(
+                Icon::new(icon)
+                    .size(crate::ui::icon_size_px(px(16.), window))
+                    .color(Color::Custom(pane_background)),
+            )
+            .tooltip(move |window, cx| {
+                if is_stop {
+                    Tooltip::for_action("Stop Generation", &editor::actions::Cancel, cx)
+                } else if is_disabled {
+                    Tooltip::for_action("Type to Send", &Chat, cx)
+                } else if is_generating {
+                    let focus_handle = focus_handle.clone();
+
+                    Tooltip::element(move |_window, cx| {
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .justify_between()
+                                    .child(Label::new("Queue and Send"))
+                                    .child(KeyBinding::for_action_in(&Chat, &focus_handle, cx)),
+                            )
+                            .child(
+                                h_flex()
+                                    .pt_1()
+                                    .gap_2()
+                                    .justify_between()
+                                    .border_t_1()
+                                    .border_color(cx.theme().colors().border_variant)
+                                    .child(Label::new("Send Immediately"))
+                                    .child(KeyBinding::for_action_in(
+                                        &SendImmediately,
+                                        &focus_handle,
+                                        cx,
+                                    )),
+                            )
+                            .into_any_element()
+                    })(window, cx)
+                } else {
+                    Tooltip::for_action("Send Message", &Chat, cx)
+                }
+            })
+            .when(!is_disabled, |this| {
+                this.on_click(cx.listener(move |this, _, window, cx| {
+                    if is_stop {
+                        this.cancel_generation(cx);
+                    } else {
+                        this.send(window, cx);
+                    }
+                }))
+            })
+            .into_any_element()
     }
 
-    fn render_add_context_button(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_add_context_button(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let focus_handle = self.message_editor.focus_handle(cx);
         let weak_self = cx.weak_entity();
 
         PopoverMenu::new("add-context-menu")
             .trigger_with_tooltip(
-                IconButton::new("add-context", IconName::Plus)
-                    .icon_size(IconSize::Small)
-                    .icon_color(Color::Muted),
+                ButtonLike::new("add-context")
+                    .size(ButtonSize::None)
+                    .width(px(20.))
+                    .height(px(20.).into())
+                    .child(
+                        Icon::new(IconName::Paperclip)
+                            .size(crate::ui::icon_size_px(px(16.), window))
+                            .color(Color::Custom(cx.theme().colors().text.opacity(0.5))),
+                    ),
                 {
                     move |_window, cx| {
                         Tooltip::for_action_in(
@@ -5480,7 +5593,7 @@ impl ThreadView {
                     }
                 },
             )
-            .anchor(gpui::Anchor::BottomLeft)
+            .anchor(gpui::Anchor::BottomRight)
             .with_handle(self.add_context_menu_handle.clone())
             .offset(gpui::Point {
                 x: px(0.0),
@@ -5651,45 +5764,6 @@ impl ThreadView {
                     editor.insert_skill_crease(&skill, window, cx);
                 });
             })
-    }
-
-    fn render_follow_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let following = self.is_following(cx);
-
-        let tooltip_label = if following {
-            if self.agent_id.as_ref() == agent::ZED_AGENT_ID.as_ref() {
-                format!("Stop Following the {}", self.agent_id)
-            } else {
-                format!("Stop Following {}", self.agent_id)
-            }
-        } else {
-            if self.agent_id.as_ref() == agent::ZED_AGENT_ID.as_ref() {
-                format!("Follow the {}", self.agent_id)
-            } else {
-                format!("Follow {}", self.agent_id)
-            }
-        };
-
-        IconButton::new("follow-agent", IconName::Crosshair)
-            .icon_size(IconSize::Small)
-            .icon_color(Color::Muted)
-            .toggle_state(following)
-            .selected_icon_color(Some(Color::Custom(cx.theme().players().agent().cursor)))
-            .tooltip(move |_window, cx| {
-                if following {
-                    Tooltip::for_action(tooltip_label.clone(), &Follow, cx)
-                } else {
-                    Tooltip::with_meta(
-                        tooltip_label.clone(),
-                        Some(&Follow),
-                        "Track the agent's location as it reads and edits files.",
-                        cx,
-                    )
-                }
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.toggle_following(window, cx);
-            }))
     }
 }
 
@@ -6135,6 +6209,7 @@ impl ThreadView {
                 let editing = self.editing_message == Some(entry_ix);
                 let editor_focus = editor.focus_handle(cx).is_focused(window);
                 let focus_border = cx.theme().colors().border_focused;
+                let user_message_ink = cx.theme().colors().text;
                 // Drop shadows render as a dark halo on transparent windows.
                 let opaque_window = cx.theme().window_background_appearance()
                     == gpui::WindowBackgroundAppearance::Opaque;
@@ -6163,7 +6238,7 @@ impl ThreadView {
                         }
                     })
                     .pb_3()
-                    .px_2()
+                    .px(px(16.))
                     .gap_1p5()
                     .w_full()
                     .when(is_editable && has_checkpoint_button, |this| {
@@ -6190,17 +6265,15 @@ impl ThreadView {
                             .relative()
                             .child(
                                 div()
-                                    .py_3()
-                                    .px_2()
-                                    .rounded_md()
-                                    .bg(cx.theme().colors().editor_background)
+                                    .py(px(6.))
+                                    .px(px(10.))
+                                    .rounded(px(8.))
+                                    .bg(user_message_ink.opacity(0.035))
                                     .border_1()
                                     .when(is_indented, |this| {
-                                        this.py_2().px_2().when(opaque_window, |this| {
-                                            this.shadow_sm()
-                                        })
+                                        this.when(opaque_window, |this| this.shadow_sm())
                                     })
-                                    .border_color(cx.theme().colors().border)
+                                    .border_color(user_message_ink.opacity(0.12))
                                     .map(|this| {
                                         if !is_editable {
                                             if is_subagent {
@@ -6214,10 +6287,7 @@ impl ThreadView {
                                         if editing && !editor_focus {
                                             return this.border_dashed()
                                         }
-                                        this.when(opaque_window, |this| this.shadow_md())
-                                            .hover(|s| {
-                                                s.border_color(focus_border.opacity(0.8))
-                                            })
+                                        this.hover(|s| s.border_color(user_message_ink.opacity(0.2)))
                                     })
                                     .text_xs()
                                     .child(editor.clone().into_any_element())
@@ -6360,7 +6430,8 @@ impl ThreadView {
                     Empty.into_any()
                 } else {
                     v_flex()
-                        .px_5()
+                        .pl(px(27.))
+                        .pr(px(16.))
                         .py_1p5()
                         .when(is_last, |this| this.pb_4())
                         .w_full()
@@ -6577,7 +6648,7 @@ impl ThreadView {
                 .size_full()
                 .absolute()
                 .inset_0()
-                .bg(cx.theme().colors().panel_background)
+                .bg(cx.theme().colors().editor_background)
                 .opacity(0.8)
                 .block_mouse_except_scroll()
                 .on_click(cx.listener(Self::cancel_editing));
@@ -7248,28 +7319,29 @@ impl ThreadView {
 
     pub(crate) fn sync_editor_mode(&mut self, cx: &mut Context<Self>) {
         let has_messages = self.list_state.item_count() > 0;
-        let v2_empty_state = !has_messages;
 
         if !has_messages {
             self.editor_expanded = false;
         }
 
+        // An empty thread shows the composer at the top of the pane with a
+        // fixed minimum height (see `render_message_editor`), so its editor
+        // starts at one line and grows with the text like the docked one.
         let mode = if self.editor_expanded {
             EditorMode::Full {
                 scale_ui_elements_with_buffer_font_size: false,
                 show_active_line_background: false,
                 sizing_behavior: SizingBehavior::ExcludeOverscrollMargin,
             }
-        } else if v2_empty_state {
-            EditorMode::Full {
-                scale_ui_elements_with_buffer_font_size: false,
-                show_active_line_background: false,
-                sizing_behavior: SizingBehavior::Default,
-            }
         } else {
+            let settings = AgentSettings::get_global(cx);
             EditorMode::AutoHeight {
-                min_lines: AgentSettings::get_global(cx).message_editor_min_lines,
-                max_lines: Some(AgentSettings::get_global(cx).set_message_editor_max_lines()),
+                min_lines: if has_messages {
+                    settings.message_editor_min_lines
+                } else {
+                    1
+                },
+                max_lines: Some(settings.set_message_editor_max_lines()),
             }
         };
         self.message_editor.update(cx, |editor, cx| {
@@ -7442,7 +7514,11 @@ impl ThreadView {
             }
         }
 
-        let panel_bg = cx.theme().colors().panel_background;
+        let panel_bg = cx.theme().colors().editor_background;
+
+        let thread = self.thread.read(cx);
+        let is_thinking =
+            thread.status() == ThreadStatus::Generating && entry_ix + 1 == thread.entries().len();
 
         v_flex()
             .gap_1()
@@ -7454,21 +7530,17 @@ impl ThreadView {
                     .w_full()
                     .pr_1()
                     .justify_between()
+                    .cursor_pointer()
                     .child(
                         h_flex()
                             .h(window.line_height() - px(2.))
                             .gap_1p5()
                             .overflow_hidden()
                             .child(
-                                Icon::new(IconName::ToolThink)
-                                    .size(IconSize::Small)
-                                    .color(Color::Muted),
-                            )
-                            .child(
                                 div()
-                                    .text_size(self.tool_name_font_size())
+                                    .text_size(px(13.))
                                     .text_color(cx.theme().colors().text_muted)
-                                    .child("Thinking"),
+                                    .child(if is_thinking { "Thinking" } else { "Thought" }),
                             ),
                     )
                     .child(
@@ -7853,7 +7925,7 @@ impl ThreadView {
             "terminal-tool-header-group-{}",
             terminal.entity_id()
         ));
-        let border_color = cx.theme().colors().border.opacity(0.6);
+        let border_color = self.tool_card_border_color(cx);
 
         let working_dir = working_dir
             .as_ref()
@@ -7947,11 +8019,12 @@ impl ThreadView {
         v_flex()
             .when(layout == ToolCallLayout::Standalone, |this| {
                 this.my_1p5()
-                    .mx_5()
+                    .ml(px(26.))
+                    .mr(px(16.))
                     .border_1()
                     .when(tool_failed || command_failed, |card| card.border_dashed())
                     .border_color(border_color)
-                    .rounded_md()
+                    .rounded(px(8.))
             })
             .overflow_hidden()
             .child(header)
@@ -8622,7 +8695,7 @@ impl ThreadView {
                     this
                 } else if use_card_layout {
                     this.my_1p5()
-                        .rounded_md()
+                        .rounded(px(8.))
                         .border_1()
                         .when(failed_or_canceled, |this| this.border_dashed())
                         .border_color(self.tool_card_border_color(cx))
@@ -8633,14 +8706,15 @@ impl ThreadView {
                 }
             })
             .when(layout == ToolCallLayout::Standalone, |this| {
+                // Cards line up with the text inside the user message cards.
                 this.map(|this| {
                     if has_location && !use_card_layout {
-                        this.ml_4()
+                        this.ml(px(22.))
                     } else {
-                        this.ml_5()
+                        this.ml(px(26.))
                     }
                 })
-                .mr_5()
+                .mr(px(16.))
             })
             .map(|this| {
                 if layout == ToolCallLayout::Floating {
@@ -10028,9 +10102,9 @@ impl ThreadView {
                     } else {
                         this.bg(linear_gradient(
                             90.,
-                            linear_color_stop(cx.theme().colors().panel_background, 1.),
+                            linear_color_stop(cx.theme().colors().editor_background, 1.),
                             linear_color_stop(
-                                cx.theme().colors().panel_background.opacity(0.2),
+                                cx.theme().colors().editor_background.opacity(0.2),
                                 0.,
                             ),
                         ))
@@ -10980,14 +11054,11 @@ impl ThreadView {
     }
 
     fn tool_card_header_bg(&self, cx: &Context<Self>) -> Hsla {
-        cx.theme()
-            .colors()
-            .element_background
-            .blend(cx.theme().colors().editor_foreground.opacity(0.025))
+        cx.theme().colors().editor_background
     }
 
     fn tool_card_border_color(&self, cx: &Context<Self>) -> Hsla {
-        cx.theme().colors().border.opacity(0.8)
+        cx.theme().colors().text.opacity(0.12)
     }
 
     fn tool_name_font_size(&self) -> Rems {
@@ -12018,7 +12089,7 @@ impl ThreadView {
         let new_speed = current_speed.toggle();
 
         if new_speed == Speed::Fast && self.pending_fast_mode_confirmation(cx).is_some() {
-            let menu_handle = self.fast_mode_menu_handle.clone();
+            let menu_handle = self.composer_options_menu_handle.clone();
             window.defer(cx, move |window, cx| {
                 menu_handle.toggle(window, cx);
             });
@@ -12308,7 +12379,7 @@ impl Render for ThreadView {
                             return;
                         }
                     }
-                    let menu_handle = this.thinking_effort_menu_handle.clone();
+                    let menu_handle = this.composer_options_menu_handle.clone();
                     window.defer(cx, move |window, cx| {
                         menu_handle.toggle(window, cx);
                     });

@@ -7,8 +7,7 @@ use gpui::{Context, Entity, WeakEntity, Window, prelude::*};
 
 use std::{rc::Rc, sync::Arc};
 use ui::{
-    Button, ContextMenu, ContextMenuEntry, KeyBinding, PopoverMenu, PopoverMenuHandle, Tooltip,
-    prelude::*,
+    ContextMenu, ContextMenuEntry, KeyBinding, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*,
 };
 
 use crate::{CycleModeSelector, ToggleProfileSelector, ui::documentation_aside_side};
@@ -130,7 +129,7 @@ impl ModeSelector {
 }
 
 impl Render for ModeSelector {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let current_mode_id = self.connection.current_mode();
         let current_mode_name = self
             .connection
@@ -142,17 +141,14 @@ impl Render for ModeSelector {
 
         let this = cx.weak_entity();
 
-        let icon = if self.menu_handle.is_deployed() {
-            IconName::ChevronUp
-        } else {
-            IconName::ChevronDown
-        };
-
-        let trigger_button = Button::new("mode-selector-trigger", current_mode_name)
-            .label_size(LabelSize::Small)
-            .color(Color::Muted)
-            .end_icon(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
-            .disabled(self.setting_mode);
+        let trigger_button = crate::ui::composer_pill_trigger(
+            "mode-selector-trigger",
+            IconName::Sparkle,
+            Some(current_mode_name.into()),
+            self.setting_mode,
+            window,
+            cx,
+        );
 
         PopoverMenu::new("mode-selector")
             .trigger_with_tooltip(
@@ -182,7 +178,7 @@ impl Render for ModeSelector {
                     }
                 }),
             )
-            .anchor(gpui::Anchor::BottomRight)
+            .anchor(gpui::Anchor::BottomLeft)
             .with_handle(self.menu_handle.clone())
             .offset(gpui::Point {
                 x: px(0.0),

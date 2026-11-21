@@ -3310,17 +3310,11 @@ fn native_available_skills(
 
 fn placeholder_text(agent_name: &str, has_commands: bool) -> String {
     if agent_name == agent::ZED_AGENT_ID.as_ref() {
-        format!(
-            "Message the {}, @ to include context, / for commands",
-            agent_name
-        )
+        "Plan, Build, / for skills, @ for context".to_string()
     } else if has_commands {
-        format!(
-            "Message {} — @ to include context, / for commands",
-            agent_name
-        )
+        "Plan, Build, / for commands, @ for context".to_string()
     } else {
-        format!("Message {} — @ to include context", agent_name)
+        "Plan, Build, @ for context".to_string()
     }
 }
 
@@ -3436,7 +3430,7 @@ impl Render for ConversationView {
         v_flex()
             .track_focus(&self.focus_handle)
             .size_full()
-            .bg(cx.theme().colors().panel_background)
+            .bg(cx.theme().colors().editor_background)
             .child(v_flex().flex_1().min_h_0().child(content))
             .when(!active_thread_renders_request_elicitations, |this| {
                 this.children(request_elicitation_connection.as_ref().map_or_else(
@@ -4502,7 +4496,7 @@ pub(crate) mod tests {
 
         assert_eq!(
             placeholder,
-            Some("Message Test — @ to include context, / for commands".to_string())
+            Some("Plan, Build, / for commands, @ for context".to_string())
         );
 
         message_editor.update_in(cx, |editor, window, cx| {

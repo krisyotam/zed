@@ -15,8 +15,8 @@ use picker::popover_menu::PickerPopoverMenu;
 use picker::{Picker, PickerDelegate};
 use settings::{AgentConfigOptionValue, SettingsStore};
 use ui::{
-    ElevationIndex, IconButton, KeyBinding, ListItem, ListItemSpacing, PopoverMenuHandle, Switch,
-    SwitchLabelPosition, ToggleState, Tooltip, prelude::*,
+    ButtonLike, ElevationIndex, IconButton, KeyBinding, ListItem, ListItemSpacing,
+    PopoverMenuHandle, Switch, SwitchLabelPosition, ToggleState, Tooltip, prelude::*,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use util::ResultExt as _;
@@ -404,22 +404,16 @@ impl ConfigOptionSelector {
             .is_some_and(|option| option.id == self.config_id)
     }
 
-    fn render_trigger_button(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Button {
+    fn render_trigger_button(&self, window: &mut Window, cx: &mut Context<Self>) -> ButtonLike {
         let Some(option) = self.current_option() else {
-            return Button::new("config-option-trigger", "Unknown")
-                .label_size(LabelSize::Small)
-                .color(Color::Muted)
-                .disabled(true);
-        };
-
-        let picker_deployed = self
-            .picker_handle
-            .as_ref()
-            .is_some_and(|picker_handle| picker_handle.is_deployed());
-        let icon = if picker_deployed {
-            IconName::ChevronUp
-        } else {
-            IconName::ChevronDown
+            return crate::ui::composer_text_trigger(
+                "config-option-trigger",
+                "Unknown".into(),
+                None,
+                true,
+                window,
+                cx,
+            );
         };
 
         let value_name = self.current_value_name();
@@ -431,14 +425,26 @@ impl ConfigOptionSelector {
             truncated
         };
 
-        Button::new(
-            ElementId::Name(format!("config-option-{}", option.id.0).into()),
-            display_name,
-        )
-        .label_size(LabelSize::Small)
-        .color(Color::Muted)
-        .end_icon(Icon::new(icon).size(IconSize::XSmall).color(Color::Muted))
-        .disabled(self.setting_value)
+        let id = ElementId::Name(format!("config-option-{}", option.id.0).into());
+        if option.category == Some(acp::SessionConfigOptionCategory::Mode) {
+            crate::ui::composer_pill_trigger(
+                id,
+                IconName::Sparkle,
+                Some(display_name.into()),
+                self.setting_value,
+                window,
+                cx,
+            )
+        } else {
+            crate::ui::composer_text_trigger(
+                id,
+                display_name.into(),
+                None,
+                self.setting_value,
+                window,
+                cx,
+            )
+        }
     }
 }
 
@@ -533,7 +539,7 @@ impl Render for ConfigOptionSelector {
                     picker,
                     trigger_button,
                     tooltip,
-                    gpui::Anchor::BottomRight,
+                    gpui::Anchor::BottomLeft,
                     cx,
                 )
                 .with_handle(picker_handle)

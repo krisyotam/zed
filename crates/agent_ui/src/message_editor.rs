@@ -2017,21 +2017,44 @@ impl Render for MessageEditor {
             .child({
                 let settings = ThemeSettings::get_global(cx);
 
+                // Prompts are written in the UI font, as in Cursor's composer,
+                // unless the user picked a dedicated agent buffer font.
+                let has_own_agent_buffer_font =
+                    settings.agent_buffer_font_family() != &settings.buffer_font.family;
+                let (font_family, font_fallbacks, font_features, font_weight) =
+                    if has_own_agent_buffer_font {
+                        (
+                            settings.agent_buffer_font_family().clone(),
+                            settings.buffer_font.fallbacks.clone(),
+                            settings.buffer_font.features.clone(),
+                            settings.buffer_font.weight,
+                        )
+                    } else {
+                        (
+                            settings.agent_ui_font_family().clone(),
+                            settings.ui_font.fallbacks.clone(),
+                            settings.ui_font.features.clone(),
+                            settings.ui_font.weight,
+                        )
+                    };
+                let font_size = settings.agent_buffer_font_size(cx);
+
                 let text_style = TextStyle {
                     color: cx.theme().colors().text,
-                    font_family: settings.agent_buffer_font_family().clone(),
-                    font_fallbacks: settings.buffer_font.fallbacks.clone(),
-                    font_features: settings.buffer_font.features.clone(),
-                    font_size: settings.agent_buffer_font_size(cx).into(),
-                    font_weight: settings.buffer_font.weight,
-                    line_height: relative(settings.buffer_line_height.value()),
+                    font_family,
+                    font_fallbacks,
+                    font_features,
+                    font_size: font_size.into(),
+                    font_weight,
+                    // 22 px lines for 14 px text.
+                    line_height: relative(22. / 14.),
                     ..Default::default()
                 };
 
                 EditorElement::new(
                     &self.editor,
                     EditorStyle {
-                        background: cx.theme().colors().editor_background,
+                        background: gpui::transparent_black(),
                         local_player: cx.theme().players().local(),
                         text: text_style,
                         syntax: cx.theme().syntax().clone(),
