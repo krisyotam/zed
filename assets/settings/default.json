@@ -72,11 +72,11 @@
   // The font family for agent responses in the agent panel. Falls back to the UI font family if unset.
   "agent_ui_font_family": null,
   // The default font size for agent responses in the agent panel. Falls back to the UI font size if unset.
-  "agent_ui_font_size": null,
+  "agent_ui_font_size": 13,
   // The font family for user messages in the agent panel. Falls back to the buffer font family if unset.
   "agent_buffer_font_family": null,
   // The default font size for user messages in the agent panel.
-  "agent_buffer_font_size": 13,
+  "agent_buffer_font_size": 14,
   // The default font size for the commit editor in the git panel and commit modal.
   "git_commit_buffer_font_size": 12,
   // The default font size for the markdown preview. Falls back to the UI font size if unset.
@@ -903,9 +903,9 @@
     //    "unicode"
     "sort_order": "default",
     // Whether to show error and warning count badges next to file names in the project panel.
-    "diagnostic_badges": false,
+    "diagnostic_badges": true,
     // Whether to show the git status indicator next to file names in the project panel.
-    "git_status_indicator": false,
+    "git_status_indicator": true,
     // Whether to enable drag-and-drop operations in the project panel.
     "drag_and_drop": true,
     // Whether to hide the root entry when only one folder is open in the window;
@@ -1280,7 +1280,7 @@
     // Minimum number of lines to display in the agent message editor.
     //
     // Default: 4
-    "message_editor_min_lines": 4,
+    "message_editor_min_lines": 1,
     // Whether to show turn statistics (elapsed time during generation, final turn duration).
     //
     // Default: false
@@ -1391,7 +1391,7 @@
     //    "errors"
     // 3. Mark files with errors and warnings:
     //    "all"
-    "show_diagnostics": "off",
+    "show_diagnostics": "all",
   },
   // Settings related to preview tabs.
   "preview_tabs": {

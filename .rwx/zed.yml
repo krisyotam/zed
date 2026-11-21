@@ -1,0 +1,64 @@
+# The fork on RWX (Kris, 2026-11-16: builds leave moirai; shared budget wrapper).
+# Started by tools/rwx.sh, which uploads the working tree to the private hetzner:zed-ci
+# bucket and passes a pre-signed link that expires within the hour.
+#   init.source-url  pre-signed tarball URL
+#   init.command     shell command run at the repo root, e.g. "cargo build -p zed --keep-going"
+# The dev profile runs with debug assertions off so rust-embed compiles the assets into the
+# binary; with them on it reads assets from the build machine's source path at run time.
+# target/debug/zed comes back stripped and zstd-compressed in out/rwx/dist/, with anything
+# else written to $DIST.
+tool-cache:
+  vault: default
+
+base:
+  image: ubuntu:24.04
+  config: rwx/base 1.2.0
+
+tasks:
+  - key: system
+    run: |
+      sudo apt-get update
+      sudo apt-get install -y build-essential gcc g++ pkg-config curl git jq make cmake clang lld llvm \
+        libasound2-dev libfontconfig-dev libgit2-dev libglib2.0-dev libssl-dev libva-dev libvulkan1 \
+        libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev libzstd-dev libsqlite3-dev libstdc++-14-dev \
+        gettext-base elfutils zstd
+      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.95.0 \
+        --profile minimal -c rustfmt -c clippy -c rust-analyzer -c rust-src \
+        -t wasm32-wasip2 -t wasm32-unknown-unknown -t x86_64-unknown-linux-musl
+      echo "$HOME/.cargo/bin:$PATH" > "$RWX_ENV/PATH"
+
+  - key: source
+    run: mkdir -p src && curl -fsSL "$SOURCE_URL" | tar xz -C src
+    env:
+      SOURCE_URL: ${{ init.source-url }}
+
+  - key: run
+    use: [system, source]
+    tool-cache: zed-cargo
+    timeout-minutes: 75
+    runner:
+      cpus: 16
+      memory: 32gb
+      disk: 100gb
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: 'false'
+      ZED_UPDATE_EXPLANATION: built from the krisyotam fork
+      COMMAND: ${{ init.command }}
+    run: |
+      export CARGO_TARGET_DIR="$PWD/target" DIST="$PWD/dist"
+      rm -rf "$DIST" && mkdir -p "$DIST"  # the tool cache restores the last run's dist
+      cd src/zed
+      status=0
+      sh -c "$COMMAND" || status=$?
+      if [ "$status" = 0 ] && [ -f "$CARGO_TARGET_DIR/debug/zed" ]; then
+        strip -o "$DIST/zed" "$CARGO_TARGET_DIR/debug/zed"
+        zstd -q -T0 -9 --rm "$DIST/zed"
+      fi
+      ls -la "$DIST"
+      exit $status
+    outputs:
+      artifacts:
+        - key: dist
+          path: dist
