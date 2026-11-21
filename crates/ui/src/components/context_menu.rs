@@ -1667,7 +1667,7 @@ impl ContextMenu {
                     .when(is_active_descendant, |item| item.aria_active_descendant())
                     .aria_label(label.clone())
                     .toggle_state(toggle_state)
-                    .start_slot(icon.map(|icon_name| {
+                    .start_slot::<Icon>(icon.map(|icon_name| {
                         Icon::new(icon_name)
                             .size(IconSize::Small)
                             .color(icon_color.unwrap_or(Color::Muted))
