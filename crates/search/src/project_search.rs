@@ -5,8 +5,10 @@ use crate::{
     ToggleCaseSensitive, ToggleIncludeIgnored, ToggleRegex, ToggleReplace, ToggleWholeWord,
     buffer_search::Deploy,
     search_bar::{
-        ActionButtonState, HistoryNavigationDirection, alignment_element, input_base_styles,
-        render_action_button, render_text_input, should_navigate_history,
+        ActionButtonState, FIND_INPUT_HEIGHT, HistoryNavigationDirection, QUERY_INPUT_HEIGHT,
+        WIDGET_BUTTON_RADIUS, WIDGET_BUTTON_SIZE, icon_size, input_border_color, input_box,
+        input_fill, input_toggle_button, input_toggles, render_action_button, render_text_input,
+        should_navigate_history, widget_icon_button,
     },
     text_finder::TextFinder,
 };
@@ -23,9 +25,9 @@ use editor::{
 use futures::{StreamExt, stream::FuturesOrdered};
 use gpui::{
     Action, AnyElement, App, AsyncApp, Context, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, Global, Hsla, InteractiveElement, IntoElement, KeyContext, ParentElement, Point,
-    Render, SharedString, Styled, Subscription, Task, TaskExt, UpdateGlobal, WeakEntity, Window,
-    actions, div,
+    Focusable, Global, Hsla, InteractiveElement, IntoElement, KeyContext, ParentElement, Pixels,
+    Point, Render, SharedString, Styled, Subscription, Task, TaskExt, UpdateGlobal, WeakEntity,
+    Window, actions, div,
 };
 use itertools::Itertools;
 use language::{Buffer, Language};
@@ -47,10 +49,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use ui::{
-    CommonAnimationExt, IconButtonShape, KeyBinding, Toggleable, Tooltip, prelude::*,
-    utils::SearchInputWidth,
-};
+use ui::{Chrome, CommonAnimationExt, KeyBinding, Tooltip, prelude::*, utils::SearchInputWidth};
 use util::{ResultExt as _, paths::PathMatcher, rel_path::RelPath};
 use workspace::{
     DeploySearch, ItemNavHistory, NewSearch, ToolbarItemEvent, ToolbarItemLocation,
@@ -76,6 +75,13 @@ actions!(
         OpenTextFinder
     ]
 );
+
+/// Width of the strip left of the query input that toggles replace.
+const REPLACE_TOGGLE_WIDTH: Pixels = px(16.);
+/// Height of the "files to include" and "files to exclude" labels.
+const FILTER_LABEL_HEIGHT: Pixels = px(22.);
+const FILTERS_TOGGLE_WIDTH: Pixels = px(25.);
+const FILTERS_TOGGLE_HEIGHT: Pixels = px(16.);
 
 fn split_glob_patterns(text: &str) -> Vec<&str> {
     let mut patterns = Vec::new();
@@ -1059,7 +1065,7 @@ impl ProjectSearchView {
 
         let query_editor = cx.new(|cx| {
             let mut editor = Editor::auto_height(1, 4, window, cx);
-            editor.set_placeholder_text("Search all files…", window, cx);
+            editor.set_placeholder_text("Search", window, cx);
             editor.set_use_autoclose(false);
             editor.set_use_selection_highlight(false);
             editor.set_text(query_text, window, cx);
@@ -1892,12 +1898,8 @@ impl ProjectSearchView {
             )
     }
 
-    fn border_color_for(&self, panel: InputPanel, cx: &App) -> Hsla {
-        if self.panels_with_errors.contains_key(&panel) {
-            Color::Error.color(cx)
-        } else {
-            cx.theme().colors().border
-        }
+    fn border_color_for(&self, panel: InputPanel, focused: bool, cx: &App) -> Hsla {
+        input_border_color(focused, self.panels_with_errors.contains_key(&panel), cx)
     }
 
     fn move_focus_to_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2318,91 +2320,354 @@ impl Render for ProjectSearchBar {
         let container_width = window.viewport_size().width;
         let input_width = SearchInputWidth::calc_width(container_width);
 
-        let input_base_styles = |panel: InputPanel| {
-            input_base_styles(search.border_color_for(panel, cx), |div| match panel {
-                InputPanel::Query | InputPanel::Replacement => div.w(input_width),
-                InputPanel::Include | InputPanel::Exclude => div.flex_grow_1(),
-            })
-        };
-        let theme_colors = cx.theme().colors();
+        let foreground = Chrome::sidebar_foreground(cx);
+        let muted_foreground = cx.theme().colors().text_muted;
+        let hover_background = Chrome::hover_background(cx);
+        let input_background = cx.theme().colors().toolbar_background.blend(input_fill(cx));
+
         let project_search = search.entity.read(cx);
         let limit_reached = project_search.search_state.limit_reached();
         let is_search_underway = project_search.pending_search.is_some();
+        let match_count = project_search.match_ranges.len();
+        let file_count = project_search.excerpts.read(cx).all_buffers_iter().count();
 
-        let color_override = match (
-            project_search.search_state,
-            &project_search.active_query,
-            &project_search.last_search_query_text,
-        ) {
-            (
-                SearchState::Completed(SearchCompletion::NoResults),
-                Some(query),
-                Some(previous_query),
-            ) if query.as_str() == previous_query => Some(Color::Error),
-            _ => None,
-        };
-
-        let match_text = search
-            .active_match_index
-            .and_then(|index| {
-                let index = index + 1;
-                let match_quantity = project_search.match_ranges.len();
-                if match_quantity > 0 {
-                    debug_assert!(match_quantity >= index);
-                    if limit_reached {
-                        Some(format!("{index}/{match_quantity}+"))
-                    } else {
-                        Some(format!("{index}/{match_quantity}"))
-                    }
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| "0/0".to_string());
+        let summary = (match_count > 0).then(|| {
+            let results = if match_count == 1 {
+                "result"
+            } else {
+                "results"
+            };
+            let files = if file_count == 1 { "file" } else { "files" };
+            let limit_marker = if limit_reached { "+" } else { "" };
+            format!("{match_count}{limit_marker} {results} in {file_count} {files}")
+        });
 
         let query_focus = search.query_editor.focus_handle(cx);
 
-        let query_column = input_base_styles(InputPanel::Query)
-            .on_action(cx.listener(|this, action, window, cx| this.confirm(action, window, cx)))
+        // The strip left of the query input shows and hides the replace row.
+        let replace_toggle = div()
+            .id("project-search-replace-toggle")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .w(REPLACE_TOGGLE_WIDTH)
+            .h(QUERY_INPUT_HEIGHT)
+            .mr(px(2.))
+            .rounded(px(3.))
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_background))
+            .on_click({
+                let focus_handle = focus_handle.clone();
+                move |_, window, cx| {
+                    if !focus_handle.is_focused(window) {
+                        window.focus(&focus_handle, cx);
+                    }
+                    window.dispatch_action(Box::new(ToggleReplace), cx);
+                }
+            })
+            .tooltip({
+                let focus_handle = focus_handle.clone();
+                move |_window, cx| {
+                    Tooltip::for_action_in("Toggle Replace", &ToggleReplace, &focus_handle, cx)
+                }
+            })
+            .child(
+                Icon::new(if search.replace_enabled {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(icon_size(Chrome::ICON_SIZE, window))
+                .color(Color::Custom(foreground)),
+            );
+
+        let query_input = input_box(
+            QUERY_INPUT_HEIGHT,
+            search.border_color_for(InputPanel::Query, query_focus.is_focused(window), cx),
+            cx,
+        )
+        .w_full()
+        .on_action(cx.listener(|this, action, window, cx| this.confirm(action, window, cx)))
+        .on_action(
+            cx.listener(|this, action, window, cx| this.previous_history_query(action, window, cx)),
+        )
+        .on_action(
+            cx.listener(|this, action, window, cx| this.next_history_query(action, window, cx)),
+        )
+        .child(render_text_input(
+            &search.query_editor,
+            input_background,
+            cx,
+        ))
+        .child(
+            input_toggles()
+                .child(SearchOption::CaseSensitive.as_input_toggle(
+                    search.search_options,
+                    SearchSource::Project(cx),
+                    focus_handle.clone(),
+                    foreground,
+                    window,
+                    cx,
+                ))
+                .child(SearchOption::WholeWord.as_input_toggle(
+                    search.search_options,
+                    SearchSource::Project(cx),
+                    focus_handle.clone(),
+                    foreground,
+                    window,
+                    cx,
+                ))
+                .child(SearchOption::Regex.as_input_toggle(
+                    search.search_options,
+                    SearchSource::Project(cx),
+                    focus_handle.clone(),
+                    foreground,
+                    window,
+                    cx,
+                )),
+        );
+
+        let query_error_line = search
+            .panels_with_errors
+            .get(&InputPanel::Query)
+            .map(|error| {
+                Label::new(error)
+                    .size(LabelSize::Small)
+                    .color(Color::Error)
+                    .mt(px(2.))
+            });
+
+        let replace_row = search.replace_enabled.then(|| {
+            let replacement_focus = search.replacement_editor.focus_handle(cx);
+            let replacement_border = search.border_color_for(
+                InputPanel::Replacement,
+                replacement_focus.is_focused(window),
+                cx,
+            );
+            h_flex()
+                .w_full()
+                .mt(px(4.))
+                .child(
+                    input_box(QUERY_INPUT_HEIGHT, replacement_border, cx)
+                        .flex_1()
+                        .min_w_0()
+                        .child(render_text_input(
+                            &search.replacement_editor,
+                            input_background,
+                            cx,
+                        )),
+                )
+                .child(
+                    render_action_button(
+                        "project-search-replace-button",
+                        IconName::Replace,
+                        is_search_underway.then_some(ActionButtonState::Disabled),
+                        "Replace Next Match",
+                        &ReplaceNext,
+                        replacement_focus.clone(),
+                        foreground,
+                        window,
+                        cx,
+                    )
+                    .ml(px(3.)),
+                )
+                .child(
+                    render_action_button(
+                        "project-search-replace-button",
+                        IconName::ReplaceAll,
+                        None,
+                        "Replace All Matches",
+                        &ReplaceAll,
+                        replacement_focus,
+                        foreground,
+                        window,
+                        cx,
+                    )
+                    .ml(px(3.)),
+                )
+        });
+
+        let filter_label = |text: &'static str| {
+            div()
+                .h(FILTER_LABEL_HEIGHT)
+                .pt(px(4.))
+                .text_size(Chrome::STATUS_TEXT_SIZE)
+                .text_color(foreground)
+                .child(text)
+        };
+
+        // The "…" under the query input's right end shows and hides the
+        // include and exclude inputs. With them shown it shares its row with
+        // the first label.
+        let filters_toggle = div()
+            .id("project-search-filter-button")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .w(FILTERS_TOGGLE_WIDTH)
+            .h(FILTERS_TOGGLE_HEIGHT)
+            .rounded(px(3.))
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_background))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_filters(window, cx);
+            }))
+            .tooltip({
+                let focus_handle = focus_handle.clone();
+                move |_window, cx| {
+                    Tooltip::for_action_in("Toggle Filters", &ToggleFilters, &focus_handle, cx)
+                }
+            })
+            .child(
+                Icon::new(IconName::Ellipsis)
+                    .size(icon_size(Chrome::ICON_SIZE, window))
+                    .color(Color::Custom(foreground)),
+            );
+
+        let details_row = h_flex()
+            .w_full()
+            .items_start()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when(search.filters_enabled, |this| {
+                        this.child(filter_label("files to include"))
+                    }),
+            )
+            .child(filters_toggle);
+
+        let filter_inputs = search.filters_enabled.then(|| {
+            let include_focused = search
+                .included_files_editor
+                .focus_handle(cx)
+                .is_focused(window);
+            let exclude_focused = search
+                .excluded_files_editor
+                .focus_handle(cx)
+                .is_focused(window);
+
+            let include = input_box(
+                FIND_INPUT_HEIGHT,
+                search.border_color_for(InputPanel::Include, include_focused, cx),
+                cx,
+            )
+            .w_full()
             .on_action(cx.listener(|this, action, window, cx| {
                 this.previous_history_query(action, window, cx)
             }))
             .on_action(
                 cx.listener(|this, action, window, cx| this.next_history_query(action, window, cx)),
             )
-            .child(div().flex_1().py_1().child(render_text_input(
-                &search.query_editor,
-                color_override,
+            .child(render_text_input(
+                &search.included_files_editor,
+                input_background,
                 cx,
-            )))
+            ))
             .child(
-                h_flex()
-                    .gap_1()
-                    .child(SearchOption::CaseSensitive.as_button(
-                        search.search_options,
-                        SearchSource::Project(cx),
-                        focus_handle.clone(),
-                    ))
-                    .child(SearchOption::WholeWord.as_button(
-                        search.search_options,
-                        SearchSource::Project(cx),
-                        focus_handle.clone(),
-                    ))
-                    .child(SearchOption::Regex.as_button(
-                        search.search_options,
-                        SearchSource::Project(cx),
-                        focus_handle.clone(),
-                    )),
+                input_toggles().child(
+                    input_toggle_button(
+                        "project-search-opened-only",
+                        IconName::Book,
+                        self.is_opened_only_enabled(cx),
+                        foreground,
+                        window,
+                        cx,
+                    )
+                    .tooltip(Tooltip::text("Only Search Open Files"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_opened_only(window, cx);
+                    })),
+                ),
             );
 
-        let matches_column = h_flex()
-            .ml_1()
-            .pl_1p5()
-            .border_l_1()
-            .border_color(theme_colors.border_variant)
+            let exclude = input_box(
+                FIND_INPUT_HEIGHT,
+                search.border_color_for(InputPanel::Exclude, exclude_focused, cx),
+                cx,
+            )
+            .w_full()
+            .on_action(cx.listener(|this, action, window, cx| {
+                this.previous_history_query(action, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, action, window, cx| this.next_history_query(action, window, cx)),
+            )
+            .child(render_text_input(
+                &search.excluded_files_editor,
+                input_background,
+                cx,
+            ))
+            .child(input_toggles().child(
+                SearchOption::IncludeIgnored.as_input_toggle(
+                    search.search_options,
+                    SearchSource::Project(cx),
+                    focus_handle.clone(),
+                    foreground,
+                    window,
+                    cx,
+                ),
+            ));
+
+            v_flex()
+                .w_full()
+                .child(include)
+                .child(filter_label("files to exclude"))
+                .child(exclude)
+        });
+
+        let filter_error_line = search
+            .panels_with_errors
+            .get(&InputPanel::Include)
+            .or_else(|| search.panels_with_errors.get(&InputPanel::Exclude))
+            .map(|error| {
+                Label::new(error)
+                    .size(LabelSize::Small)
+                    .color(Color::Error)
+                    .mt(px(2.))
+            });
+
+        let summary_line = (summary.is_some() || is_search_underway).then(|| {
+            h_flex()
+                .id("matches")
+                .gap_1p5()
+                .pt(px(5.))
+                .text_size(Chrome::TEXT_SIZE)
+                .text_color(muted_foreground)
+                .children(summary)
+                .when(is_search_underway, |this| {
+                    this.child(
+                        Icon::new(IconName::ArrowCircle)
+                            .color(Color::Custom(muted_foreground))
+                            .size(IconSize::Small)
+                            .with_rotate_animation(2),
+                    )
+                })
+                .when(limit_reached, |this| {
+                    this.tooltip(Tooltip::text(
+                        "Search Limits Reached\nTry narrowing your search",
+                    ))
+                })
+        });
+
+        let is_collapsed = search.results_editor.read(cx).has_any_buffer_folded(cx);
+        let (icon, tooltip_label) = if is_collapsed {
+            (IconName::ChevronUpDown, "Expand All Search Results")
+        } else {
+            (IconName::ChevronDownUp, "Collapse All Search Results")
+        };
+
+        // Zed's own controls, which Cursor's search view does not have, sit to
+        // the right of the query input in the same style.
+        let navigation = h_flex()
+            .flex_none()
+            .h(QUERY_INPUT_HEIGHT)
+            .ml(px(8.))
             .child(render_action_button(
                 "project-search-nav-button",
-                IconName::ChevronLeft,
+                IconName::ArrowUp,
                 search
                     .active_match_index
                     .is_none()
@@ -2410,213 +2675,66 @@ impl Render for ProjectSearchBar {
                 "Select Previous Match",
                 &SelectPreviousMatch,
                 query_focus.clone(),
-            ))
-            .child(render_action_button(
-                "project-search-nav-button",
-                IconName::ChevronRight,
-                search
-                    .active_match_index
-                    .is_none()
-                    .then_some(ActionButtonState::Disabled),
-                "Select Next Match",
-                &SelectNextMatch,
-                query_focus.clone(),
+                foreground,
+                window,
+                cx,
             ))
             .child(
-                div()
-                    .id("matches")
-                    .ml_2()
-                    .min_w(rems_from_px(40.))
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .child(
-                                Label::new(match_text)
-                                    .size(LabelSize::Small)
-                                    .when(search.active_match_index.is_some(), |this| {
-                                        this.color(Color::Disabled)
-                                    }),
-                            )
-                            .when(is_search_underway, |this| {
-                                this.child(
-                                    Icon::new(IconName::ArrowCircle)
-                                        .color(Color::Accent)
-                                        .size(IconSize::Small)
-                                        .with_rotate_animation(2)
-                                        .into_any_element(),
-                                )
-                            }),
-                    )
-                    .when(limit_reached, |this| {
-                        this.tooltip(Tooltip::text(
-                            "Search Limits Reached\nTry narrowing your search",
-                        ))
-                    }),
-            );
-
-        let mode_column = h_flex()
-            .gap_1()
-            .min_w_64()
-            .child(
-                IconButton::new("project-search-filter-button", IconName::Filter)
-                    .shape(IconButtonShape::Square)
-                    .tooltip(|_window, cx| {
-                        Tooltip::for_action("Toggle Filters", &ToggleFilters, cx)
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_filters(window, cx);
-                    }))
-                    .toggle_state(
-                        self.active_project_search
-                            .as_ref()
-                            .map(|search| search.read(cx).filters_enabled)
-                            .unwrap_or_default(),
-                    )
-                    .tooltip({
-                        let focus_handle = focus_handle.clone();
-                        move |_window, cx| {
-                            Tooltip::for_action_in(
-                                "Toggle Filters",
-                                &ToggleFilters,
-                                &focus_handle,
-                                cx,
-                            )
-                        }
-                    }),
+                render_action_button(
+                    "project-search-nav-button",
+                    IconName::ArrowDown,
+                    search
+                        .active_match_index
+                        .is_none()
+                        .then_some(ActionButtonState::Disabled),
+                    "Select Next Match",
+                    &SelectNextMatch,
+                    query_focus.clone(),
+                    foreground,
+                    window,
+                    cx,
+                )
+                .ml(px(3.)),
             )
-            .child(render_action_button(
-                "project-search",
-                IconName::Replace,
-                self.active_project_search
-                    .as_ref()
-                    .map(|search| search.read(cx).replace_enabled)
-                    .and_then(|enabled| enabled.then_some(ActionButtonState::Toggled)),
-                "Toggle Replace",
-                &ToggleReplace,
-                focus_handle.clone(),
-            ))
-            .child(matches_column);
-
-        let is_collapsed = search.results_editor.read(cx).has_any_buffer_folded(cx);
-
-        let (icon, tooltip_label) = if is_collapsed {
-            (IconName::ChevronUpDown, "Expand All Search Results")
-        } else {
-            (IconName::ChevronDownUp, "Collapse All Search Results")
-        };
-
-        let expand_button = IconButton::new("project-search-collapse-expand", icon)
-            .shape(IconButtonShape::Square)
-            .tooltip(move |_, cx| {
-                Tooltip::for_action_in(
-                    tooltip_label,
-                    &ToggleAllSearchResults,
-                    &query_focus.clone(),
+            .child(
+                widget_icon_button(
+                    "project-search-collapse-expand",
+                    icon,
+                    WIDGET_BUTTON_SIZE,
+                    WIDGET_BUTTON_RADIUS,
+                    None,
+                    foreground,
+                    window,
                     cx,
                 )
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                if let Some(active_view) = &this.active_project_search {
-                    active_view.update(cx, |active_view, cx| {
-                        active_view.toggle_all_search_results(&ToggleAllSearchResults, window, cx);
-                    })
-                }
-            }));
-
-        let search_line = h_flex()
-            .pl_0p5()
-            .w_full()
-            .gap_2()
-            .child(expand_button)
-            .child(query_column)
-            .child(mode_column);
-
-        let replace_line = search.replace_enabled.then(|| {
-            let replace_column = input_base_styles(InputPanel::Replacement).child(
-                div().flex_1().py_1().child(render_text_input(
-                    &search.replacement_editor,
-                    None,
-                    cx,
-                )),
+                .ml(px(3.))
+                .tooltip(move |_, cx| {
+                    Tooltip::for_action_in(tooltip_label, &ToggleAllSearchResults, &query_focus, cx)
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(active_view) = &this.active_project_search {
+                        active_view.update(cx, |active_view, cx| {
+                            active_view.toggle_all_search_results(
+                                &ToggleAllSearchResults,
+                                window,
+                                cx,
+                            );
+                        })
+                    }
+                })),
             );
 
-            let focus_handle = search.replacement_editor.read(cx).focus_handle(cx);
-            let replace_actions = h_flex()
-                .min_w_64()
-                .gap_1()
-                .child(render_action_button(
-                    "project-search-replace-button",
-                    IconName::ReplaceNext,
-                    is_search_underway.then_some(ActionButtonState::Disabled),
-                    "Replace Next Match",
-                    &ReplaceNext,
-                    focus_handle.clone(),
-                ))
-                .child(render_action_button(
-                    "project-search-replace-button",
-                    IconName::ReplaceAll,
-                    Default::default(),
-                    "Replace All Matches",
-                    &ReplaceAll,
-                    focus_handle,
-                ));
-
-            h_flex()
-                .w_full()
-                .gap_2()
-                .child(alignment_element())
-                .child(replace_column)
-                .child(replace_actions)
-        });
-
-        let filter_line = search.filters_enabled.then(|| {
-            let include = input_base_styles(InputPanel::Include)
-                .on_action(cx.listener(|this, action, window, cx| {
-                    this.previous_history_query(action, window, cx)
-                }))
-                .on_action(cx.listener(|this, action, window, cx| {
-                    this.next_history_query(action, window, cx)
-                }))
-                .child(render_text_input(&search.included_files_editor, None, cx));
-            let exclude = input_base_styles(InputPanel::Exclude)
-                .on_action(cx.listener(|this, action, window, cx| {
-                    this.previous_history_query(action, window, cx)
-                }))
-                .on_action(cx.listener(|this, action, window, cx| {
-                    this.next_history_query(action, window, cx)
-                }))
-                .child(render_text_input(&search.excluded_files_editor, None, cx));
-            let mode_column = h_flex()
-                .gap_1()
-                .min_w_64()
-                .child(
-                    IconButton::new("project-search-opened-only", IconName::FolderSearch)
-                        .shape(IconButtonShape::Square)
-                        .toggle_state(self.is_opened_only_enabled(cx))
-                        .tooltip(Tooltip::text("Only Search Open Files"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_opened_only(window, cx);
-                        })),
-                )
-                .child(SearchOption::IncludeIgnored.as_button(
-                    search.search_options,
-                    SearchSource::Project(cx),
-                    focus_handle,
-                ));
-
-            h_flex()
-                .w_full()
-                .gap_2()
-                .child(alignment_element())
-                .child(
-                    h_flex()
-                        .w(input_width)
-                        .gap_2()
-                        .child(include)
-                        .child(exclude),
-                )
-                .child(mode_column)
-        });
+        let query_column = v_flex()
+            .flex_1()
+            .min_w_0()
+            .max_w(input_width)
+            .child(query_input)
+            .children(query_error_line)
+            .children(replace_row)
+            .child(details_row)
+            .children(filter_inputs)
+            .children(filter_error_line)
+            .children(summary_line);
 
         let mut key_context = KeyContext::default();
         key_context.add("ProjectSearchBar");
@@ -2628,32 +2746,9 @@ impl Render for ProjectSearchBar {
             key_context.add("in_replace");
         }
 
-        let query_error_line = search
-            .panels_with_errors
-            .get(&InputPanel::Query)
-            .map(|error| {
-                Label::new(error)
-                    .size(LabelSize::Small)
-                    .color(Color::Error)
-                    .mt_neg_1()
-                    .ml_2()
-            });
-
-        let filter_error_line = search
-            .panels_with_errors
-            .get(&InputPanel::Include)
-            .or_else(|| search.panels_with_errors.get(&InputPanel::Exclude))
-            .map(|error| {
-                Label::new(error)
-                    .size(LabelSize::Small)
-                    .color(Color::Error)
-                    .mt_neg_1()
-                    .ml_2()
-            });
-
         v_flex()
-            .gap_2()
             .w_full()
+            .py(px(4.))
             .key_context(key_context)
             .on_action(cx.listener(|this, _: &ToggleFocus, window, cx| {
                 this.move_focus_to_results(window, cx)
@@ -2695,11 +2790,14 @@ impl Render for ProjectSearchBar {
             .on_action(cx.listener(Self::select_next_match))
             .on_action(cx.listener(Self::select_prev_match))
             .on_action(cx.listener(Self::open_text_finder))
-            .child(search_line)
-            .children(query_error_line)
-            .children(replace_line)
-            .children(filter_line)
-            .children(filter_error_line)
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .child(replace_toggle)
+                    .child(query_column)
+                    .child(navigation),
+            )
             .into_any_element()
     }
 }

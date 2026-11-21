@@ -2,7 +2,7 @@ use bitflags::bitflags;
 pub use buffer_search::BufferSearchBar;
 pub use editor::HighlightKey;
 use editor::SearchSettings;
-use gpui::{Action, App, ClickEvent, Entity, FocusHandle, IntoElement, actions};
+use gpui::{Action, App, ClickEvent, Entity, FocusHandle, Hsla, IntoElement, actions};
 use project::search::SearchQuery;
 pub use project_search::ProjectSearchView;
 use ui::{IconButtonShape, Tooltip, prelude::*};
@@ -87,9 +87,9 @@ pub enum SearchOption {
     Backwards,
 }
 
-const REPLACE_PLACEHOLDER: &str = "Replace in project…";
-const INCLUDE_PLACEHOLDER: &str = "Include: e.g. src/**/*.rs";
-const EXCLUDE_PLACEHOLDER: &str = "Exclude: e.g. vendor/*, *.lock";
+const REPLACE_PLACEHOLDER: &str = "Replace";
+const INCLUDE_PLACEHOLDER: &str = "e.g. src/**/*.rs";
+const EXCLUDE_PLACEHOLDER: &str = "e.g. vendor/*, *.lock";
 
 pub enum SearchSource<'a, 'b> {
     Buffer,
@@ -164,6 +164,48 @@ impl SearchOption {
         })
         .shape(IconButtonShape::Square)
         .toggle_state(active.contains(self.as_options()))
+        .tooltip(move |_window, cx| Tooltip::for_action_in(label, action, &focus_handle, cx))
+    }
+
+    /// The option as a toggle inside the right end of a search input, the way
+    /// Cursor draws match case, whole word and regex.
+    pub(crate) fn as_input_toggle(
+        &self,
+        active: SearchOptions,
+        search_source: SearchSource,
+        focus_handle: FocusHandle,
+        foreground: Hsla,
+        window: &Window,
+        cx: &App,
+    ) -> impl IntoElement {
+        let action = self.to_toggle_action();
+        let label = self.label();
+
+        search_bar::input_toggle_button(
+            (label, matches!(search_source, SearchSource::Buffer) as u32),
+            self.icon(),
+            active.contains(self.as_options()),
+            foreground,
+            window,
+            cx,
+        )
+        .map(|button| match search_source {
+            SearchSource::Buffer => {
+                let focus_handle = focus_handle.clone();
+                button.on_click(move |_: &ClickEvent, window, cx| {
+                    if !focus_handle.is_focused(window) {
+                        window.focus(&focus_handle, cx);
+                    }
+                    window.dispatch_action(action.boxed_clone(), cx);
+                })
+            }
+            SearchSource::Project(cx) => {
+                let options = self.as_options();
+                button.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.toggle_search_option(options, window, cx);
+                }))
+            }
+        })
         .tooltip(move |_window, cx| Tooltip::for_action_in(label, action, &focus_handle, cx))
     }
 }

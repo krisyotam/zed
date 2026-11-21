@@ -1,7 +1,7 @@
 use crate::ItemHandle;
 use gpui::{
     AnyView, App, Context, Div, Entity, EntityId, EventEmitter, Global, KeyContext,
-    ParentElement as _, Render, Styled, Window,
+    ParentElement as _, Render, Styled, Window, deferred,
 };
 use language::LanguageRegistry;
 use std::sync::Arc;
@@ -11,6 +11,10 @@ use ui::{Chrome, h_flex, v_flex};
 /// Inset of the toolbar's first row from the pane edges. The breadcrumbs add
 /// the rest of Cursor's 16 px themselves.
 const TOOLBAR_EDGE_PADDING: Pixels = px(8.);
+
+/// Gap between overlay items and the pane's right edge, which keeps them clear
+/// of the editor's vertical scrollbar.
+const OVERLAY_RIGHT_INSET: Pixels = px(28.);
 
 pub struct PaneSearchBarCallbacks {
     pub setup_search_bar:
@@ -63,6 +67,9 @@ pub enum ToolbarItemLocation {
     PrimaryLeft,
     PrimaryRight,
     Secondary,
+    /// Floats over the top right corner of the active item, directly under
+    /// the toolbar's rows, without taking any of the item's space.
+    Overlay,
 }
 
 pub struct Toolbar {
@@ -108,6 +115,16 @@ impl Toolbar {
             }
         })
     }
+
+    fn overlay_items(&self) -> impl Iterator<Item = &dyn ToolbarItemViewHandle> {
+        self.items.iter().filter_map(|(item, location)| {
+            if *location == ToolbarItemLocation::Overlay {
+                Some(item.as_ref())
+            } else {
+                None
+            }
+        })
+    }
 }
 
 impl Render for Toolbar {
@@ -118,6 +135,11 @@ impl Render for Toolbar {
 
         let secondary_items = self
             .secondary_items()
+            .map(|item| item.to_any())
+            .collect::<Vec<_>>();
+
+        let overlay_items = self
+            .overlay_items()
             .map(|item| item.to_any())
             .collect::<Vec<_>>();
 
@@ -177,6 +199,22 @@ impl Render for Toolbar {
                         })
                         .gap(DynamicSpacing::Base06.rems(cx))
                         .children(secondary_items),
+                )
+            })
+            .when(!overlay_items.is_empty(), |this| {
+                // A zero height anchor on the toolbar's bottom edge. What it
+                // holds is drawn after the active item, so it floats over it.
+                this.child(
+                    div().relative().w_full().h_0().child(deferred(
+                        h_flex()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right(OVERLAY_RIGHT_INSET)
+                            .items_start()
+                            .justify_end()
+                            .children(overlay_items),
+                    )),
                 )
             })
     }

@@ -6,9 +6,9 @@ use crate::{
     ToggleCaseSensitive, ToggleRegex, ToggleReplace, ToggleSelection, ToggleWholeWord,
     buffer_search::registrar::WithResultsOrExternalQuery,
     search_bar::{
-        ActionButtonState, HistoryNavigationDirection, alignment_element,
-        filter_search_results_input, input_base_styles, render_action_button, render_text_input,
-        should_navigate_history,
+        ActionButtonState, FIND_INPUT_HEIGHT, HistoryNavigationDirection, WIDGET_BUTTON_RADIUS,
+        WIDGET_BUTTON_SIZE, icon_size, input_border_color, input_box, input_fill, input_toggles,
+        render_action_button, render_text_input, should_navigate_history, widget_icon_button,
     },
 };
 use any_vec::AnyVec;
@@ -20,9 +20,9 @@ use editor::{
 };
 use futures::channel::oneshot;
 use gpui::{
-    App, ClickEvent, Context, Entity, EventEmitter, Focusable, InteractiveElement as _,
-    IntoElement, KeyContext, ParentElement as _, Render, ScrollHandle, Styled, Subscription, Task,
-    TaskExt, WeakEntity, Window, div,
+    App, BoxShadow, ClickEvent, Context, Entity, EventEmitter, Focusable, InteractiveElement as _,
+    IntoElement, KeyContext, ParentElement as _, Pixels, Render, ScrollHandle, Styled,
+    Subscription, Task, TaskExt, WeakEntity, Window, deferred, div,
 };
 use language::{Language, LanguageRegistry};
 use project::{
@@ -34,7 +34,7 @@ use settings::{SeedQuerySetting, Settings};
 use std::{any::TypeId, sync::Arc};
 use zed_actions::{outline::ToggleOutline, workspace::CopyPath, workspace::CopyRelativePath};
 
-use ui::{BASE_REM_SIZE_IN_PX, IconButtonShape, Tooltip, prelude::*, utils::SearchInputWidth};
+use ui::{Chrome, Tooltip, prelude::*};
 use util::{ResultExt, paths::PathMatcher};
 use workspace::{
     ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, Workspace,
@@ -49,6 +49,21 @@ pub use registrar::{DivRegistrar, register_pane_search_actions};
 use registrar::{ForDeployed, ForDismissed, SearchActionsRegistrar};
 
 const MAX_BUFFER_SEARCH_HISTORY_SIZE: usize = 50;
+
+/// Width of the find input; the replace input under it matches.
+const FIND_INPUT_WIDTH: Pixels = px(223.);
+/// Width of the find input when it filters project search results, where the
+/// match count and the navigation buttons are not shown.
+const FIND_IN_RESULTS_INPUT_WIDTH: Pixels = px(369.);
+/// Height of the find widget with find only, and with the replace row shown.
+const FIND_WIDGET_HEIGHT: Pixels = px(33.);
+const FIND_REPLACE_WIDGET_HEIGHT: Pixels = px(62.);
+/// Width of the strip on the widget's left edge that toggles replace.
+const REPLACE_TOGGLE_WIDTH: Pixels = px(18.);
+const MATCH_COUNT_MIN_WIDTH: Pixels = px(69.);
+/// Inset of the widget from the right end of a multibuffer's toolbar row, which
+/// itself sits 8 px in from the pane edge, for 28 px in all.
+const MULTIBUFFER_WIDGET_RIGHT_INSET: Pixels = px(20.);
 
 pub use zed_actions::buffer_search::{
     Deploy, DeployReplace, Dismiss, FocusEditor, UseSelectionForFind,
@@ -162,134 +177,225 @@ impl Render for BufferSearchBar {
             None
         };
 
-        let narrow_mode =
-            self.scroll_handle.bounds().size.width / window.rem_size() < 340. / BASE_REM_SIZE_IN_PX;
-
         let workspace::searchable::SearchOptions {
             case,
             word,
             regex,
             replacement,
             selection,
-            select_all,
+            select_all: _,
             find_in_results,
         } = self.supported_options(cx);
 
         self.query_editor.update(cx, |query_editor, cx| {
             if query_editor.placeholder_text(cx).is_none() {
-                query_editor.set_placeholder_text("Search…", window, cx);
+                query_editor.set_placeholder_text("Find", window, cx);
             }
         });
 
         self.replacement_editor.update(cx, |editor, cx| {
-            editor.set_placeholder_text("Replace with…", window, cx);
+            editor.set_placeholder_text("Replace", window, cx);
         });
 
-        let mut color_override = None;
-        let match_text = self
+        let foreground = cx.theme().colors().text;
+        let muted_foreground = cx.theme().colors().text_muted;
+        let disabled_foreground = cx.theme().colors().icon_disabled;
+        let widget_background = cx.theme().colors().elevated_surface_background;
+        let input_background = widget_background.blend(input_fill(cx));
+
+        let match_count = self
             .active_searchable_item
             .as_ref()
             .and_then(|searchable_item| {
-                if self.query(cx).is_empty() {
-                    return None;
-                }
-                let matches_count = self
-                    .searchable_items_with_matches
+                self.searchable_items_with_matches
                     .get(&searchable_item.downgrade())
-                    .map(|(matches, _)| matches.len())
-                    .unwrap_or(0);
-                if let Some(match_ix) = self.active_match_index {
-                    Some(format!("{}/{}", match_ix + 1, matches_count))
-                } else {
-                    color_override = Some(Color::Error); // No matches found
-                    None
-                }
             })
-            .unwrap_or_else(|| "0/0".to_string());
+            .map(|(matches, _)| matches.len())
+            .unwrap_or(0);
+        let query_is_empty = self.query(cx).is_empty();
+        let (match_text, match_color) = match self.active_match_index {
+            Some(match_index) if !query_is_empty => (
+                SharedString::from(format!("{} of {match_count}", match_index + 1)),
+                foreground,
+            ),
+            _ if query_is_empty => (SharedString::from("No results"), foreground),
+            _ => (SharedString::from("No results"), Color::Error.color(cx)),
+        };
+
         let should_show_replace_input = self.replace_enabled && replacement;
+        let query_focused = self.query_editor.focus_handle(cx).is_focused(window);
         let in_replace = self.replacement_editor.focus_handle(cx).is_focused(window);
 
-        let theme_colors = cx.theme().colors();
-        let query_border = if self.query_error.is_some() {
-            Color::Error.color(cx)
-        } else {
-            theme_colors.border
+        // The strip on the widget's left edge shows and hides the replace row.
+        let replace_toggle = {
+            let hover_background = Chrome::hover_background(cx);
+            let icon = if should_show_replace_input {
+                IconName::ChevronDown
+            } else {
+                IconName::ChevronRight
+            };
+            let icon_color = if replacement {
+                foreground
+            } else {
+                disabled_foreground
+            };
+            div()
+                .id("buffer-search-replace-toggle")
+                .flex()
+                .flex_none()
+                .self_stretch()
+                .w(REPLACE_TOGGLE_WIDTH)
+                .items_center()
+                .justify_center()
+                .rounded(px(3.))
+                .when(replacement, |this| {
+                    let click_focus_handle = focus_handle.clone();
+                    let tooltip_focus_handle = focus_handle.clone();
+                    this.cursor_pointer()
+                        .hover(move |style| style.bg(hover_background))
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            if !click_focus_handle.is_focused(window) {
+                                window.focus(&click_focus_handle, cx);
+                            }
+                            window.dispatch_action(Box::new(ToggleReplace), cx);
+                        })
+                        .tooltip(move |_window, cx| {
+                            Tooltip::for_action_in(
+                                "Toggle Replace",
+                                &ToggleReplace,
+                                &tooltip_focus_handle,
+                                cx,
+                            )
+                        })
+                })
+                .child(
+                    Icon::new(icon)
+                        .size(icon_size(Chrome::ICON_SIZE, window))
+                        .color(Color::Custom(icon_color)),
+                )
         };
-        let replacement_border = theme_colors.border;
 
-        let container_width = window.viewport_size().width;
-        let input_width = SearchInputWidth::calc_width(container_width);
-
-        let input_base_styles =
-            |border_color| input_base_styles(border_color, |div| div.w(input_width));
-
-        let input_style = if find_in_results {
-            filter_search_results_input(query_border, |div| div.w(input_width), cx)
+        let query_input = input_box(
+            FIND_INPUT_HEIGHT,
+            input_border_color(query_focused, self.query_error.is_some(), cx),
+            cx,
+        )
+        .w(if find_in_results {
+            FIND_IN_RESULTS_INPUT_WIDTH
         } else {
-            input_base_styles(query_border)
-        };
-
-        let query_column = input_style
-            .child(div().flex_1().min_w_0().py_1().child(render_text_input(
-                &self.query_editor,
-                color_override,
-                cx,
-            )))
-            .child(
-                h_flex()
+            FIND_INPUT_WIDTH
+        })
+        .when(find_in_results, |this| {
+            this.child(
+                div()
                     .flex_none()
-                    .gap_1()
-                    .when(case, |div| {
-                        div.child(SearchOption::CaseSensitive.as_button(
-                            self.search_options,
-                            SearchSource::Buffer,
-                            focus_handle.clone(),
-                        ))
-                    })
-                    .when(word, |div| {
-                        div.child(SearchOption::WholeWord.as_button(
-                            self.search_options,
-                            SearchSource::Buffer,
-                            focus_handle.clone(),
-                        ))
-                    })
-                    .when(regex, |div| {
-                        div.child(SearchOption::Regex.as_button(
-                            self.search_options,
-                            SearchSource::Buffer,
-                            focus_handle.clone(),
-                        ))
-                    }),
-            );
+                    .mr(px(6.))
+                    .text_size(Chrome::STATUS_TEXT_SIZE)
+                    .text_color(muted_foreground)
+                    .child("Find in Results"),
+            )
+        })
+        .child(render_text_input(&self.query_editor, input_background, cx))
+        .child(
+            input_toggles()
+                .when(case, |this| {
+                    this.child(SearchOption::CaseSensitive.as_input_toggle(
+                        self.search_options,
+                        SearchSource::Buffer,
+                        focus_handle.clone(),
+                        foreground,
+                        window,
+                        cx,
+                    ))
+                })
+                .when(word, |this| {
+                    this.child(SearchOption::WholeWord.as_input_toggle(
+                        self.search_options,
+                        SearchSource::Buffer,
+                        focus_handle.clone(),
+                        foreground,
+                        window,
+                        cx,
+                    ))
+                })
+                .when(regex, |this| {
+                    this.child(SearchOption::Regex.as_input_toggle(
+                        self.search_options,
+                        SearchSource::Buffer,
+                        focus_handle.clone(),
+                        foreground,
+                        window,
+                        cx,
+                    ))
+                }),
+        );
 
-        let mode_column = h_flex()
-            .gap_1()
-            .min_w_64()
-            .when(replacement, |this| {
-                this.child(render_action_button(
-                    "buffer-search-bar-toggle",
-                    IconName::Replace,
-                    self.replace_enabled.then_some(ActionButtonState::Toggled),
-                    "Toggle Replace",
-                    &ToggleReplace,
-                    focus_handle.clone(),
-                ))
+        let query_focus = self.query_editor.focus_handle(cx);
+        let find_row = h_flex()
+            .child(query_input)
+            .when(!find_in_results, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .ml(px(3.))
+                        .pl(px(2.))
+                        .min_w(MATCH_COUNT_MIN_WIDTH)
+                        .whitespace_nowrap()
+                        .text_size(Chrome::STATUS_TEXT_SIZE)
+                        .text_color(match_color)
+                        .child(match_text),
+                )
+                .child(
+                    render_action_button(
+                        "buffer-search-nav-button",
+                        IconName::ArrowUp,
+                        self.active_match_index
+                            .is_none()
+                            .then_some(ActionButtonState::Disabled),
+                        "Select Previous Match",
+                        &SelectPreviousMatch,
+                        query_focus.clone(),
+                        foreground,
+                        window,
+                        cx,
+                    )
+                    .ml(px(3.)),
+                )
+                .child(
+                    render_action_button(
+                        "buffer-search-nav-button",
+                        IconName::ArrowDown,
+                        self.active_match_index
+                            .is_none()
+                            .then_some(ActionButtonState::Disabled),
+                        "Select Next Match",
+                        &SelectNextMatch,
+                        query_focus,
+                        foreground,
+                        window,
+                        cx,
+                    )
+                    .ml(px(3.)),
+                )
             })
             .when(selection, |this| {
                 this.child(
-                    IconButton::new(
+                    widget_icon_button(
                         "buffer-search-bar-toggle-search-selection-button",
-                        IconName::Quote,
+                        IconName::Menu,
+                        WIDGET_BUTTON_SIZE,
+                        WIDGET_BUTTON_RADIUS,
+                        self.selection_search_enabled
+                            .is_some()
+                            .then_some(ActionButtonState::Toggled),
+                        foreground,
+                        window,
+                        cx,
                     )
-                    .style(ButtonStyle::Subtle)
-                    .shape(IconButtonShape::Square)
-                    .when(self.selection_search_enabled.is_some(), |button| {
-                        button.style(ButtonStyle::Filled)
-                    })
+                    .ml(px(2.))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.toggle_selection(&ToggleSelection, window, cx);
                     }))
-                    .toggle_state(self.selection_search_enabled.is_some())
                     .tooltip({
                         let focus_handle = focus_handle.clone();
                         move |_window, cx| {
@@ -303,116 +409,110 @@ impl Render for BufferSearchBar {
                     }),
                 )
             })
-            .when(!find_in_results, |el| {
-                let query_focus = self.query_editor.focus_handle(cx);
-                let matches_column = h_flex()
-                    .pl_2()
-                    .ml_2()
-                    .border_l_1()
-                    .border_color(theme_colors.border_variant)
-                    .child(render_action_button(
-                        "buffer-search-nav-button",
-                        ui::IconName::ChevronLeft,
-                        self.active_match_index
-                            .is_none()
-                            .then_some(ActionButtonState::Disabled),
-                        "Select Previous Match",
-                        &SelectPreviousMatch,
-                        query_focus.clone(),
-                    ))
-                    .child(render_action_button(
-                        "buffer-search-nav-button",
-                        ui::IconName::ChevronRight,
-                        self.active_match_index
-                            .is_none()
-                            .then_some(ActionButtonState::Disabled),
-                        "Select Next Match",
-                        &SelectNextMatch,
-                        query_focus.clone(),
-                    ))
-                    .when(!narrow_mode, |this| {
-                        this.child(div().ml_2().min_w(rems_from_px(40.)).child(
-                            Label::new(match_text).size(LabelSize::Small).color(
-                                if self.active_match_index.is_some() {
-                                    Color::Default
-                                } else {
-                                    Color::Disabled
-                                },
-                            ),
-                        ))
-                    });
-
-                el.when(select_all, |el| {
-                    el.child(render_action_button(
-                        "buffer-search-nav-button",
-                        IconName::SelectAll,
-                        Default::default(),
-                        "Select All Matches",
-                        &SelectAllMatches,
-                        query_focus.clone(),
-                    ))
-                })
-                .child(matches_column)
-            })
-            .when(find_in_results, |el| {
-                el.child(render_action_button(
+            .child(
+                render_action_button(
                     "buffer-search",
                     IconName::Close,
-                    Default::default(),
+                    None,
                     "Close Search Bar",
                     &Dismiss,
-                    focus_handle.clone(),
-                ))
-            });
-
-        let has_collapse_button = collapse_expand_button.is_some();
-
-        let search_line = h_flex()
-            .w_full()
-            .gap_2()
-            .when(find_in_results, |el| el.child(alignment_element()))
-            .when(!find_in_results && has_collapse_button, |el| {
-                el.pl_0p5().child(collapse_expand_button.expect("button"))
-            })
-            .child(query_column)
-            .child(mode_column);
-
-        let replace_line = should_show_replace_input.then(|| {
-            let replace_column = input_base_styles(replacement_border).child(
-                div()
-                    .flex_1()
-                    .py_1()
-                    .child(render_text_input(&self.replacement_editor, None, cx)),
-            );
-            let focus_handle = self.replacement_editor.read(cx).focus_handle(cx);
-
-            let replace_actions = h_flex()
-                .min_w_64()
-                .gap_1()
-                .child(render_action_button(
-                    "buffer-search-replace-button",
-                    IconName::ReplaceNext,
-                    Default::default(),
-                    "Replace Next Match",
-                    &ReplaceNext,
-                    focus_handle.clone(),
-                ))
-                .child(render_action_button(
-                    "buffer-search-replace-button",
-                    IconName::ReplaceAll,
-                    Default::default(),
-                    "Replace All Matches",
-                    &ReplaceAll,
                     focus_handle,
-                ));
+                    foreground,
+                    window,
+                    cx,
+                )
+                .ml(px(3.)),
+            );
 
+        let replace_row = should_show_replace_input.then(|| {
+            let replacement_focus = self.replacement_editor.focus_handle(cx);
             h_flex()
-                .w_full()
-                .gap_2()
-                .when(has_collapse_button, |this| this.child(alignment_element()))
-                .child(replace_column)
-                .child(replace_actions)
+                .child(
+                    input_box(
+                        FIND_INPUT_HEIGHT,
+                        input_border_color(in_replace, false, cx),
+                        cx,
+                    )
+                    .w(FIND_INPUT_WIDTH)
+                    .child(render_text_input(
+                        &self.replacement_editor,
+                        input_background,
+                        cx,
+                    )),
+                )
+                .child(
+                    render_action_button(
+                        "buffer-search-replace-button",
+                        IconName::Replace,
+                        None,
+                        "Replace Next Match",
+                        &ReplaceNext,
+                        replacement_focus.clone(),
+                        foreground,
+                        window,
+                        cx,
+                    )
+                    .ml(px(3.)),
+                )
+                .child(
+                    render_action_button(
+                        "buffer-search-replace-button",
+                        IconName::ReplaceAll,
+                        None,
+                        "Replace All Matches",
+                        &ReplaceAll,
+                        replacement_focus,
+                        foreground,
+                        window,
+                        cx,
+                    )
+                    .ml(px(3.)),
+                )
         });
+
+        // Below the rows, so an error grows the widget downward without
+        // moving the inputs.
+        let query_error_line = self
+            .query_error
+            .as_ref()
+            .map(|error| Label::new(error).size(LabelSize::Small).color(Color::Error));
+
+        let shadow_opacity = if cx.theme().appearance().is_light() {
+            0.16
+        } else {
+            0.36
+        };
+
+        let widget = h_flex()
+            .occlude()
+            .items_start()
+            .min_h(if should_show_replace_input {
+                FIND_REPLACE_WIDGET_HEIGHT
+            } else {
+                FIND_WIDGET_HEIGHT
+            })
+            .pl(px(2.))
+            .pr(px(3.))
+            .bg(widget_background)
+            .border_l_1()
+            .border_r_1()
+            .border_b_1()
+            .border_color(Chrome::divider(cx))
+            .rounded_b(px(4.))
+            .shadow(vec![
+                BoxShadow::new(px(0.), px(0.), gpui::black().opacity(shadow_opacity))
+                    .blur_radius(px(8.))
+                    .spread_radius(px(2.)),
+            ])
+            .child(replace_toggle)
+            .child(
+                v_flex()
+                    .pt(px(3.))
+                    .gap(px(3.))
+                    .child(find_row)
+                    .children(replace_row)
+                    .children(query_error_line),
+            );
 
         let mut key_context = KeyContext::new_with_defaults();
         key_context.add("BufferSearchBar");
@@ -420,43 +520,30 @@ impl Render for BufferSearchBar {
             key_context.add("in_replace");
         }
 
-        let query_error_line = self.query_error.as_ref().map(|error| {
-            Label::new(error)
-                .size(LabelSize::Small)
-                .color(Color::Error)
-                .mt_neg_1()
-                .ml_2()
-        });
-
-        let search_line =
-            h_flex()
+        // A multibuffer keeps its fold and diff style buttons in the toolbar
+        // row, and the widget floats from under that row. Everywhere else the
+        // toolbar floats the widget itself.
+        let root = match collapse_expand_button {
+            Some(collapse_expand_button) => h_flex()
                 .relative()
-                .child(search_line)
-                .when(!narrow_mode && !find_in_results, |this| {
-                    this.child(
-                        h_flex()
-                            .absolute()
-                            .right_0()
-                            .when(has_collapse_button, |this| {
-                                this.pr_2()
-                                    .border_r_1()
-                                    .border_color(cx.theme().colors().border_variant)
-                            })
-                            .child(render_action_button(
-                                "buffer-search",
-                                IconName::Close,
-                                Default::default(),
-                                "Close Search Bar",
-                                &Dismiss,
-                                focus_handle.clone(),
-                            )),
-                    )
-                });
+                .w_full()
+                .h(Chrome::BREADCRUMBS_HEIGHT)
+                .pl_0p5()
+                .child(collapse_expand_button)
+                .child(deferred(
+                    h_flex()
+                        .absolute()
+                        .top(Chrome::BREADCRUMBS_HEIGHT)
+                        .left_0()
+                        .right(MULTIBUFFER_WIDGET_RIGHT_INSET)
+                        .items_start()
+                        .justify_end()
+                        .child(widget),
+                )),
+            None => h_flex().child(widget),
+        };
 
-        v_flex()
-            .id("buffer_search")
-            .gap_2()
-            .w_full()
+        root.id("buffer_search")
             .track_scroll(&self.scroll_handle)
             .key_context(key_context)
             .capture_action(cx.listener(Self::tab))
@@ -500,9 +587,6 @@ impl Render for BufferSearchBar {
             .when(selection, |this| {
                 this.on_action(cx.listener(Self::toggle_selection))
             })
-            .child(search_line)
-            .children(query_error_line)
-            .children(replace_line)
             .into_any_element()
     }
 }
@@ -954,7 +1038,7 @@ impl BufferSearchBar {
         if self.needs_expand_collapse_option(cx) {
             ToolbarItemLocation::PrimaryLeft
         } else {
-            ToolbarItemLocation::Secondary
+            ToolbarItemLocation::Overlay
         }
     }
 
@@ -3546,14 +3630,14 @@ mod tests {
 
     #[perf]
     #[gpui::test]
-    async fn test_hides_and_uses_secondary_when_in_singleton_buffer(cx: &mut TestAppContext) {
+    async fn test_hides_and_uses_overlay_when_in_singleton_buffer(cx: &mut TestAppContext) {
         let (editor, search_bar, cx) = init_test(cx);
 
         let initial_location = search_bar.update_in(cx, |search_bar, window, cx| {
             search_bar.set_active_pane_item(Some(&editor), window, cx)
         });
 
-        assert_eq!(initial_location, ToolbarItemLocation::Secondary);
+        assert_eq!(initial_location, ToolbarItemLocation::Overlay);
 
         let mut events = cx.events::<ToolbarItemEvent, BufferSearchBar>(&search_bar);
 
@@ -3572,7 +3656,7 @@ mod tests {
 
         assert_eq!(
             events.try_recv().unwrap(),
-            (ToolbarItemEvent::ChangeLocation(ToolbarItemLocation::Secondary))
+            (ToolbarItemEvent::ChangeLocation(ToolbarItemLocation::Overlay))
         );
     }
 
@@ -3748,7 +3832,7 @@ mod tests {
 
     #[perf]
     #[gpui::test]
-    async fn test_hides_and_uses_secondary_when_part_of_project_search(cx: &mut TestAppContext) {
+    async fn test_hides_and_uses_overlay_when_part_of_project_search(cx: &mut TestAppContext) {
         let (editor, search_bar, cx) = init_multibuffer_test(cx);
 
         editor.update(cx, |editor, _| {
@@ -3778,7 +3862,7 @@ mod tests {
 
         assert_eq!(
             events.try_recv().unwrap(),
-            (ToolbarItemEvent::ChangeLocation(ToolbarItemLocation::Secondary))
+            (ToolbarItemEvent::ChangeLocation(ToolbarItemLocation::Overlay))
         );
     }
 
