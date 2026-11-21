@@ -1,4 +1,4 @@
-use gpui::{Action, Entity, OwnedMenu, OwnedMenuItem, Subscription, actions};
+use gpui::{Action, Entity, Hsla, OwnedMenu, OwnedMenuItem, Subscription, actions, point};
 use settings::{Settings, SettingsStore};
 use workspace::AccessibleMode;
 
@@ -6,9 +6,15 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use smallvec::SmallVec;
-use ui::{ContextMenu, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*};
+use ui::{Chrome, ContextMenu, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*};
 
+use crate::chrome_button::ChromeButton;
 use crate::title_bar_settings::TitleBarSettings;
+
+const APP_ICON: IconName = IconName::Box;
+const APP_BUTTON_WIDTH: Pixels = Chrome::TITLE_BAR_HEIGHT;
+/// The app button fills the bar above its bottom divider.
+const APP_BUTTON_HEIGHT: Pixels = px(34.);
 
 actions!(
     app_menu,
@@ -152,37 +158,52 @@ impl ApplicationMenu {
         })
     }
 
+    /// Collapsed form used when `title_bar.show_menus` is off: a single
+    /// button in the place of the app button that opens the first menu, after
+    /// which the whole menu bar expands.
     fn render_application_menu(&self, entry: &MenuEntry) -> impl IntoElement {
-        let handle = entry.handle.clone();
+        let trigger = Self::app_button_trigger(entry, IconName::Menu)
+            .aria_label("Application menu")
+            .tooltip(Tooltip::text("Open Application Menu"));
+        self.render_menu(entry, trigger, false)
+    }
 
-        let menu_name = entry.menu.name.clone();
-        let entry = entry.clone();
-
-        // Application menu must have same ids as first menu item in standard menu
-        div()
-            .id(format!("{}-menu-item", menu_name))
-            .occlude()
-            .child(
-                PopoverMenu::new(format!("{}-menu-popover", menu_name))
-                    .menu(move |window, cx| {
-                        Self::build_menu_from_items(entry.clone(), window, cx).into()
-                    })
-                    .trigger_with_tooltip(
-                        IconButton::new(
-                            SharedString::from(format!("{}-menu-trigger", menu_name)),
-                            ui::IconName::Menu,
-                        )
-                        .style(ButtonStyle::Subtle)
-                        .icon_size(IconSize::Small)
-                        .tab_index(0isize)
-                        .aria_label("Application menu"),
-                        Tooltip::text("Open Application Menu"),
-                    )
-                    .with_handle(handle),
-            )
+    /// The first menu (the one named after the app) opens from the app icon
+    /// at the left edge instead of from a text label.
+    fn render_app_button(&self, entry: &MenuEntry, icon_color: Hsla) -> impl IntoElement {
+        let trigger = Self::app_button_trigger(entry, APP_ICON)
+            .color(icon_color)
+            .aria_label(entry.menu.name.clone());
+        self.render_menu(entry, trigger, true)
     }
 
     fn render_standard_menu(&self, entry: &MenuEntry) -> impl IntoElement {
+        let menu_name = entry.menu.name.clone();
+        let trigger = ChromeButton::label(
+            SharedString::from(format!("{}-menu-trigger", menu_name)),
+            menu_name,
+        )
+        .tab_index(0isize);
+        self.render_menu(entry, trigger, true)
+    }
+
+    fn app_button_trigger(entry: &MenuEntry, icon: IconName) -> ChromeButton {
+        ChromeButton::icon(
+            SharedString::from(format!("{}-menu-trigger", entry.menu.name)),
+            icon,
+        )
+        .width(APP_BUTTON_WIDTH)
+        .height(APP_BUTTON_HEIGHT)
+        .flat()
+        .tab_index(0isize)
+    }
+
+    fn render_menu(
+        &self,
+        entry: &MenuEntry,
+        trigger: ChromeButton,
+        switch_on_hover: bool,
+    ) -> impl IntoElement {
         let current_handle = entry.handle.clone();
 
         let menu_name = entry.menu.name.clone();
@@ -194,6 +215,8 @@ impl ApplicationMenu {
             .map(|entry| entry.handle.clone())
             .collect();
 
+        // The collapsed application menu uses the same ids as the first menu of
+        // the expanded bar, so an open popover survives the switch between them.
         div()
             .id(format!("{}-menu-item", menu_name))
             .occlude()
@@ -202,25 +225,21 @@ impl ApplicationMenu {
                     .menu(move |window, cx| {
                         Self::build_menu_from_items(entry.clone(), window, cx).into()
                     })
-                    .trigger(
-                        Button::new(
-                            SharedString::from(format!("{}-menu-trigger", menu_name)),
-                            menu_name,
-                        )
-                        .style(ButtonStyle::Subtle)
-                        .label_size(LabelSize::Small)
-                        .tab_index(0isize),
-                    )
+                    .trigger(trigger)
+                    // Align the menu's outer edge with the trigger's, directly below it.
+                    .offset(point(px(0.), px(0.)))
                     .with_handle(current_handle.clone()),
             )
-            .on_hover(move |hover_enter, window, cx| {
-                if *hover_enter && !current_handle.is_deployed() {
-                    all_handles.iter().for_each(|h| h.hide(cx));
+            .when(switch_on_hover, move |this| {
+                this.on_hover(move |hover_enter, window, cx| {
+                    if *hover_enter && !current_handle.is_deployed() {
+                        all_handles.iter().for_each(|h| h.hide(cx));
 
-                    // We need to defer this so that this menu handle can take focus from the previous menu
-                    let handle = current_handle.clone();
-                    window.defer(cx, move |window, cx| handle.show(window, cx));
-                }
+                        // We need to defer this so that this menu handle can take focus from the previous menu
+                        let handle = current_handle.clone();
+                        window.defer(cx, move |window, cx| handle.show(window, cx));
+                    }
+                })
             })
     }
 
@@ -326,20 +345,22 @@ impl Render for ApplicationMenu {
             }
         }
 
-        div()
+        let app_icon_color = cx.theme().colors().icon;
+
+        h_flex()
             .key_context("ApplicationMenu")
-            .flex()
-            .flex_row()
-            .gap_x_1()
             .when(!all_menus_shown && !self.entries.is_empty(), |this| {
                 this.child(self.render_application_menu(&self.entries[0]))
             })
             .when(all_menus_shown, |this| {
-                this.children(
-                    self.entries
-                        .iter()
-                        .map(|entry| self.render_standard_menu(entry)),
-                )
+                this.children(self.entries.iter().enumerate().map(|(index, entry)| {
+                    if index == 0 {
+                        self.render_app_button(entry, app_icon_color)
+                            .into_any_element()
+                    } else {
+                        self.render_standard_menu(entry).into_any_element()
+                    }
+                }))
             })
     }
 }

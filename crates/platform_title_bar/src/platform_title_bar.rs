@@ -11,6 +11,7 @@ use settings::Settings;
 use smallvec::SmallVec;
 use std::mem;
 use ui::{
+    Chrome,
     prelude::*,
     utils::{TRAFFIC_LIGHT_PADDING, platform_title_bar_height},
 };
@@ -25,10 +26,14 @@ pub use system_window_tabs::{
     DraggedWindowTab, MergeAllWindows, MoveTabToNewWindow, ShowNextWindowTab, ShowPreviousWindowTab,
 };
 
+const DIVIDER_THICKNESS: Pixels = px(1.);
+
 pub struct PlatformTitleBar {
     id: ElementId,
     platform_style: PlatformStyle,
     children: SmallVec<[AnyElement; 2]>,
+    center_child: Option<AnyElement>,
+    flush_start: bool,
     should_move: bool,
     system_window_tabs: Entity<SystemWindowTabs>,
     button_layout: Option<WindowButtonLayout>,
@@ -44,6 +49,8 @@ impl PlatformTitleBar {
             id: id.into(),
             platform_style,
             children: SmallVec::new(),
+            center_child: None,
+            flush_start: false,
             should_move: false,
             system_window_tabs,
             button_layout: None,
@@ -77,6 +84,19 @@ impl PlatformTitleBar {
         T: IntoIterator<Item = AnyElement>,
     {
         self.children = children.into_iter().collect();
+    }
+
+    /// Sets an element laid over the whole bar, so that it can be centered in
+    /// the window independently of the children at either end.
+    pub fn set_center_child(&mut self, center_child: Option<AnyElement>) {
+        self.center_child = center_child;
+    }
+
+    /// Drops the start padding the bar otherwise keeps when there are no
+    /// window controls or traffic lights on that side, so the first child
+    /// touches the window edge.
+    pub fn set_flush_start(&mut self, flush_start: bool) {
+        self.flush_start = flush_start;
     }
 
     pub fn set_button_layout(&mut self, button_layout: Option<WindowButtonLayout>) {
@@ -188,14 +208,20 @@ impl Render for PlatformTitleBar {
         let titlebar_color = self.title_bar_color(window, cx);
         let close_action = Box::new(workspace::CloseWindow);
         let children = mem::take(&mut self.children);
+        let center_child = self.center_child.take();
+        let flush_start = self.flush_start;
+        let divider_color = Chrome::divider(cx);
 
         let button_layout = self.effective_button_layout(&decorations, cx);
         let sidebar = self.sidebar_render_state(cx);
 
         let title_bar = h_flex()
             .window_control_area(WindowControlArea::Drag)
+            .relative()
             .w_full()
             .h(height)
+            // Room for the bottom divider, which is drawn inside the bar's height.
+            .pb(DIVIDER_THICKNESS)
             .map(|this| {
                 this.on_mouse_down_out(cx.listener(move |this, _ev, _window, _cx| {
                     this.should_move = false;
@@ -246,7 +272,7 @@ impl Render for PlatformTitleBar {
                 let show_left_controls = !(sidebar.open && sidebar.side == SidebarSide::Left);
 
                 if window.is_fullscreen() {
-                    this.pl_2()
+                    this.when(!flush_start, |this| this.pl_2())
                 } else if self.platform_style == PlatformStyle::Mac && show_left_controls {
                     this.pl(px(TRAFFIC_LIGHT_PADDING))
                 } else if let Some(controls) = show_left_controls
@@ -261,7 +287,7 @@ impl Render for PlatformTitleBar {
                 {
                     this.child(controls)
                 } else {
-                    this.pl_2()
+                    this.when(!flush_start, |this| this.pl_2())
                 }
             })
             .map(|el| match decorations {
@@ -280,6 +306,12 @@ impl Render for PlatformTitleBar {
                     // this border is to avoid a transparent gap in the rounded corners
                     .mt(px(-1.))
                     .mb(px(-1.))
+                    // The negative margins hide this border at the top and bottom, so
+                    // grow by both to keep the visible bar at its full height. The
+                    // Windows caption buttons are sized to the unchanged height.
+                    .when(self.platform_style != PlatformStyle::Windows, |el| {
+                        el.h(height + px(2.))
+                    })
                     .border(px(1.))
                     .border_color(titlebar_color),
             })
@@ -295,6 +327,26 @@ impl Render for PlatformTitleBar {
                     .overflow_x_hidden()
                     .w_full()
                     .children(children),
+            )
+            .when_some(center_child, |title_bar, center_child| {
+                title_bar.child(
+                    h_flex()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom(DIVIDER_THICKNESS)
+                        .child(center_child),
+                )
+            })
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(DIVIDER_THICKNESS)
+                    .bg(divider_color),
             )
             .when(!window.is_fullscreen(), |title_bar| {
                 let show_right_controls = !(sidebar.open && sidebar.side == SidebarSide::Right);

@@ -1,14 +1,15 @@
 mod application_menu;
+mod chrome_button;
 pub mod collab;
 mod onboarding_banner;
 mod plan_chip;
 mod title_bar_settings;
 mod update_version;
 
-use crate::application_menu::{ApplicationMenu, show_menus};
+use crate::application_menu::ApplicationMenu;
+use crate::chrome_button::ChromeButton;
 use crate::plan_chip::PlanChip;
 use agent_settings::{AgentSettings, WindowLayout};
-use arrayvec::ArrayVec;
 use git_ui::worktree_picker::WorktreePicker;
 pub use platform_title_bar::{
     self, DraggedWindowTab, MergeAllWindows, MoveTabToNewWindow, PlatformTitleBar,
@@ -27,10 +28,10 @@ use client::{Client, UserStore, zed_urls};
 use command_palette_hooks::CommandPaletteFilter;
 
 use gpui::{
-    Action, Anchor, Animation, AnimationExt, AnyElement, App, Context, Element, Entity, Focusable,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, TaskExt, WeakEntity, Window, actions, div,
-    pulsating_between,
+    Action, Anchor, Animation, AnimationExt, AnyElement, App, Context, Element, Entity, EntityId,
+    Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
+    StatefulInteractiveElement, Styled, Subscription, TaskExt, Transformation, WeakEntity, Window,
+    actions, div, percentage, pulsating_between,
 };
 use onboarding_banner::OnboardingBanner;
 use project::{
@@ -46,13 +47,14 @@ use std::time::Duration;
 use theme::ActiveTheme;
 use title_bar_settings::TitleBarSettings;
 use ui::{
-    Avatar, ButtonLike, ContextMenu, ContextMenuEntry, IconWithIndicator, Indicator, PopoverMenu,
-    PopoverMenuHandle, TintColor, Tooltip, prelude::*, utils::platform_title_bar_height,
+    Avatar, ButtonLike, Chrome, ContextMenu, ContextMenuEntry, IconWithIndicator, Indicator,
+    PopoverMenu, PopoverMenuHandle, TintColor, Tooltip, prelude::*,
 };
 use update_version::UpdateVersion;
 use util::ResultExt;
 use workspace::{
-    AccessibleMode, MultiWorkspace, ToggleWorktreeSecurity, Workspace,
+    MultiWorkspace, Pane, ToggleWorktreeSecurity, Workspace,
+    dock::DockPosition,
     notifications::{NotifyResultExt, NotifyTaskExt as _},
 };
 
@@ -63,6 +65,17 @@ pub use onboarding_banner::restore_banner;
 const MAX_PROJECT_NAME_LENGTH: usize = 40;
 const MAX_BRANCH_NAME_LENGTH: usize = 40;
 const MAX_SHORT_SHA_LENGTH: usize = 8;
+
+/// Space between the last menu and the sidebar toggle.
+const NAVIGATION_CONTROLS_MARGIN: Pixels = px(46.);
+/// Space between the sidebar toggle and the back and forward arrows.
+const NAVIGATION_ARROWS_MARGIN: Pixels = px(8.);
+const ICON_BUTTON_GAP: Pixels = px(2.);
+/// Space between the right-hand controls and the window controls.
+const RIGHT_GROUP_END_PADDING: Pixels = px(6.);
+const PROJECT_NAME_HEIGHT: Pixels = px(24.);
+const PROJECT_NAME_HORIZONTAL_PADDING: Pixels = px(6.);
+const PROJECT_NAME_CORNER_RADIUS: Pixels = px(6.);
 
 actions!(
     collab,
@@ -207,6 +220,9 @@ pub struct TitleBar {
     update_version: Entity<UpdateVersion>,
     screen_share_popover_handle: PopoverMenuHandle<ContextMenu>,
     _diagnostics_subscription: Option<gpui::Subscription>,
+    /// Re-renders the back and forward arrows when the active pane's
+    /// navigation history changes.
+    active_pane_history_subscription: Option<(EntityId, Subscription)>,
 }
 
 impl Render for TitleBar {
@@ -227,10 +243,6 @@ impl Render for TitleBar {
         let title_bar_settings = *TitleBarSettings::get_global(cx);
         let button_layout = title_bar_settings.button_layout;
         let is_git_enabled = ProjectSettings::get_global(cx).git.enabled.status;
-
-        let show_menus = show_menus(cx);
-
-        let mut children = <ArrayVec<_, 5>>::new();
 
         let mut project_name = None;
         let mut repository = None;
@@ -289,58 +301,69 @@ impl Render for TitleBar {
             }
         }
 
-        children.push(
-            h_flex()
-                .h_full()
-                .gap_0p5()
-                .map(|title_bar| {
-                    let mut render_project_items = title_bar_settings.show_branch_name
-                        || title_bar_settings.show_project_items;
-                    title_bar
-                        .when_some(
-                            self.application_menu.clone().filter(|_| !show_menus),
-                            |title_bar, menu| {
-                                // Hide the project/branch items to make room when the
-                                // menu bar is expanded -- except in accessible mode,
-                                // where the menu bar is always expanded but those
-                                // controls must still remain reachable.
-                                render_project_items &= !menu
-                                    .update(cx, |menu, cx| menu.all_menus_shown(cx))
-                                    || cx.accessible_mode();
-                                title_bar.child(menu)
-                            },
-                        )
-                        .children(self.render_restricted_mode(cx))
-                        .when(render_project_items, |title_bar| {
-                            title_bar
-                                .when(title_bar_settings.show_project_items, |title_bar| {
-                                    title_bar
-                                        .children(self.render_project_host(cx))
-                                        .child(self.render_project_name(project_name, window, cx))
-                                })
-                                .when_some(
-                                    repository.filter(|_| is_git_enabled),
-                                    |title_bar, repository| {
-                                        title_bar.children(self.render_worktree_and_branch(
-                                            repository,
-                                            linked_worktree_name,
-                                            cx,
-                                        ))
-                                    },
-                                )
-                        })
-                })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .into_any_element(),
-        );
-
-        children.push(self.render_collaborator_list(window, cx).into_any_element());
-
-        if title_bar_settings.show_onboarding_banner {
-            if let Some(banner) = &self.banner {
-                children.push(banner.clone().into_any_element())
+        let render_project_items =
+            title_bar_settings.show_branch_name || title_bar_settings.show_project_items;
+        let mut leading_title_items = Vec::new();
+        let mut title = None;
+        let mut trailing_title_items = Vec::new();
+        leading_title_items.extend(self.render_restricted_mode(cx));
+        if render_project_items {
+            if title_bar_settings.show_project_items {
+                leading_title_items.extend(self.render_project_host(cx));
+                title = Some(
+                    self.render_project_name(project_name, window, cx)
+                        .into_any_element(),
+                );
+            }
+            if let Some(repository) = repository.filter(|_| is_git_enabled) {
+                trailing_title_items.extend(self.render_worktree_and_branch(
+                    repository,
+                    linked_worktree_name,
+                    cx,
+                ));
             }
         }
+
+        // The two sides share the width equally so the title stays centered in
+        // the window no matter how wide the items beside it are.
+        let center = h_flex()
+            .w_full()
+            .child(h_flex().flex_1().min_w_0().justify_end().when(
+                !leading_title_items.is_empty(),
+                |this| {
+                    this.child(
+                        h_flex()
+                            .gap_1()
+                            .pr_1()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .children(leading_title_items),
+                    )
+                },
+            ))
+            .children(title.map(|title| {
+                h_flex()
+                    .flex_none()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(title)
+            }))
+            .child(h_flex().flex_1().min_w_0().justify_start().when(
+                !trailing_title_items.is_empty(),
+                |this| {
+                    this.child(
+                        h_flex()
+                            .gap_1()
+                            .pl_1()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .children(trailing_title_items),
+                    )
+                },
+            ))
+            .into_any_element();
+
+        let left_group = h_flex()
+            .children(self.application_menu.clone())
+            .children(self.render_navigation_controls(cx))
+            .into_any_element();
 
         let status = self.client.status();
         let status = &*status.borrow();
@@ -357,76 +380,54 @@ impl Render for TitleBar {
                 status,
                 client::Status::SignedOut | client::Status::AuthenticationError
             );
+        let is_in_call = ActiveCall::global(cx).read(cx).room().is_some();
 
-        children.push(
-            h_flex()
-                .pr_1()
-                .gap_1()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(self.render_call_controls(window, cx))
-                .children(self.render_connection_status(status, cx))
-                .child(self.update_version.clone())
-                .when(
-                    user.is_none()
-                        && is_signed_out_or_auth_error
-                        && TitleBarSettings::get_global(cx).show_sign_in,
-                    |this| this.child(self.render_sign_in_button(cx)),
+        let right_group = h_flex()
+            .gap_1()
+            .pr(RIGHT_GROUP_END_PADDING)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(self.render_dock_controls(cx))
+            .when(is_in_call, |this| {
+                this.child(self.render_collaborator_list(window, cx))
+            })
+            .when(title_bar_settings.show_onboarding_banner, |this| {
+                this.children(self.banner.clone())
+            })
+            .child(self.render_call_controls(window, cx))
+            .children(self.render_connection_status(status, cx))
+            .child(self.update_version.clone())
+            .when(
+                user.is_none()
+                    && is_signed_out_or_auth_error
+                    && TitleBarSettings::get_global(cx).show_sign_in,
+                |this| this.child(self.render_sign_in_button(cx)),
+            )
+            .when(is_signing_in, |this| {
+                this.child(
+                    Label::new("Signing in…")
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .with_animation(
+                            "signing-in",
+                            Animation::new(Duration::from_secs(2))
+                                .repeat()
+                                .with_easing(pulsating_between(0.4, 0.8)),
+                            |label, delta| label.alpha(delta),
+                        ),
                 )
-                .when(is_signing_in, |this| {
-                    this.child(
-                        Label::new("Signing in…")
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .with_animation(
-                                "signing-in",
-                                Animation::new(Duration::from_secs(2))
-                                    .repeat()
-                                    .with_easing(pulsating_between(0.4, 0.8)),
-                                |label, delta| label.alpha(delta),
-                            ),
-                    )
-                })
-                .when(TitleBarSettings::get_global(cx).show_user_menu, |this| {
-                    this.child(self.render_user_menu_button(cx))
-                })
-                .into_any_element(),
-        );
+            })
+            .when(TitleBarSettings::get_global(cx).show_user_menu, |this| {
+                this.child(self.render_user_menu_button(cx))
+            })
+            .into_any_element();
 
-        if show_menus {
-            self.platform_titlebar.update(cx, |this, _| {
-                this.set_button_layout(button_layout);
-                this.set_children(
-                    self.application_menu
-                        .clone()
-                        .map(|menu| menu.into_any_element()),
-                );
-            });
-
-            let height = platform_title_bar_height(window);
-            let title_bar_color = self.platform_titlebar.update(cx, |platform_titlebar, cx| {
-                platform_titlebar.title_bar_color(window, cx)
-            });
-
-            v_flex()
-                .w_full()
-                .child(self.platform_titlebar.clone().into_any_element())
-                .child(
-                    h_flex()
-                        .bg(title_bar_color)
-                        .h(height)
-                        .pl_2()
-                        .justify_between()
-                        .w_full()
-                        .children(children),
-                )
-                .into_any_element()
-        } else {
-            self.platform_titlebar.update(cx, |this, _| {
-                this.set_button_layout(button_layout);
-                this.set_children(children);
-            });
-            self.platform_titlebar.clone().into_any_element()
-        }
+        self.platform_titlebar.update(cx, |this, _| {
+            this.set_button_layout(button_layout);
+            this.set_flush_start(true);
+            this.set_children([left_group, right_group]);
+            this.set_center_child(Some(center));
+        });
+        self.platform_titlebar.clone().into_any_element()
     }
 }
 
@@ -517,6 +518,7 @@ impl TitleBar {
             update_version,
             screen_share_popover_handle: PopoverMenuHandle::default(),
             _diagnostics_subscription: None,
+            active_pane_history_subscription: None,
         };
 
         this.observe_diagnostics(cx);
@@ -526,6 +528,158 @@ impl TitleBar {
 
     fn worktree_count(&self, cx: &App) -> usize {
         self.project.read(cx).visible_worktrees(cx).count()
+    }
+
+    fn observe_active_pane_history(&mut self, active_pane: &Entity<Pane>, cx: &mut Context<Self>) {
+        let active_pane_id = active_pane.entity_id();
+        if self
+            .active_pane_history_subscription
+            .as_ref()
+            .is_some_and(|(observed_pane_id, _)| *observed_pane_id == active_pane_id)
+        {
+            return;
+        }
+        // A pane reports navigation history changes by notifying its toolbar.
+        let toolbar = active_pane.read(cx).toolbar().clone();
+        let subscription = cx.observe(&toolbar, |_, _, cx| cx.notify());
+        self.active_pane_history_subscription = Some((active_pane_id, subscription));
+    }
+
+    fn render_navigation_controls(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let workspace_entity = self.workspace.upgrade()?;
+        let (active_pane, is_left_dock_open) = {
+            let workspace_state = workspace_entity.read(cx);
+            (
+                workspace_state.active_pane().clone(),
+                workspace_state.left_dock().read(cx).is_open(),
+            )
+        };
+        self.observe_active_pane_history(&active_pane, cx);
+        let (can_navigate_backward, can_navigate_forward) = {
+            let pane = active_pane.read(cx);
+            (pane.can_navigate_backward(), pane.can_navigate_forward())
+        };
+
+        let toggle_left_dock = ChromeButton::icon(
+            "title-bar-toggle-left-dock",
+            if is_left_dock_open {
+                IconName::ThreadsSidebarLeftOpen
+            } else {
+                IconName::ThreadsSidebarLeftClosed
+            },
+        )
+        .aria_label("Toggle Left Dock")
+        .tooltip(|_window, cx| {
+            Tooltip::for_action("Toggle Left Dock", &workspace::ToggleLeftDock, cx)
+        })
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.toggle_dock(DockPosition::Left, window, cx);
+        }));
+
+        let navigate_backward =
+            ChromeButton::icon("title-bar-navigate-backward", IconName::ArrowLeft)
+                .aria_label("Go Back")
+                .disabled(!can_navigate_backward)
+                .tooltip(|_window, cx| Tooltip::for_action("Go Back", &workspace::GoBack, cx))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.workspace
+                        .update(cx, |workspace, cx| {
+                            let pane = workspace.active_pane().downgrade();
+                            workspace.go_back(pane, window, cx).detach_and_log_err(cx);
+                        })
+                        .log_err();
+                }));
+
+        let navigate_forward =
+            ChromeButton::icon("title-bar-navigate-forward", IconName::ArrowRight)
+                .aria_label("Go Forward")
+                .disabled(!can_navigate_forward)
+                .tooltip(|_window, cx| Tooltip::for_action("Go Forward", &workspace::GoForward, cx))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.workspace
+                        .update(cx, |workspace, cx| {
+                            let pane = workspace.active_pane().downgrade();
+                            workspace
+                                .go_forward(pane, window, cx)
+                                .detach_and_log_err(cx);
+                        })
+                        .log_err();
+                }));
+
+        Some(
+            h_flex()
+                .when(self.application_menu.is_some(), |this| {
+                    this.ml(NAVIGATION_CONTROLS_MARGIN)
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(toggle_left_dock)
+                .child(
+                    h_flex()
+                        .ml(NAVIGATION_ARROWS_MARGIN)
+                        .gap(ICON_BUTTON_GAP)
+                        .child(navigate_backward)
+                        .child(navigate_forward),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_dock_controls(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let workspace_entity = self.workspace.upgrade()?;
+        let is_bottom_dock_open = workspace_entity.read(cx).bottom_dock().read(cx).is_open();
+
+        // The left dock icon turned a quarter so its filled strip sits at the bottom.
+        let toggle_bottom_dock = ChromeButton::icon(
+            "title-bar-toggle-bottom-dock",
+            if is_bottom_dock_open {
+                IconName::ThreadsSidebarLeftOpen
+            } else {
+                IconName::ThreadsSidebarLeftClosed
+            },
+        )
+        .icon_transformation(Transformation::rotate(percentage(0.75)))
+        .aria_label("Toggle Bottom Dock")
+        .tooltip(|_window, cx| {
+            Tooltip::for_action("Toggle Bottom Dock", &workspace::ToggleBottomDock, cx)
+        })
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.toggle_dock(DockPosition::Bottom, window, cx);
+        }));
+
+        let toggle_right_dock = ChromeButton::icon("title-bar-toggle-right-dock", IconName::Thread)
+            .aria_label("Toggle Agent Panel")
+            .tooltip(|_window, cx| {
+                Tooltip::for_action("Toggle Right Dock", &workspace::ToggleRightDock, cx)
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_dock(DockPosition::Right, window, cx);
+            }));
+
+        let open_settings = ChromeButton::icon("title-bar-open-settings", IconName::Settings)
+            .aria_label("Open Settings")
+            .tooltip(|_window, cx| {
+                Tooltip::for_action("Open Settings", &zed_actions::OpenSettings, cx)
+            })
+            .on_click(|_, window, cx| {
+                window.dispatch_action(zed_actions::OpenSettings.boxed_clone(), cx);
+            });
+
+        Some(
+            h_flex()
+                .gap(ICON_BUTTON_GAP)
+                .child(toggle_bottom_dock)
+                .child(toggle_right_dock)
+                .child(open_settings)
+                .into_any_element(),
+        )
+    }
+
+    fn toggle_dock(&mut self, position: DockPosition, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.toggle_dock(position, window, cx)
+            })
+            .log_err();
     }
 
     fn toggle_update_simulation(&mut self, cx: &mut Context<Self>) {
@@ -837,25 +991,31 @@ impl TitleBar {
                     cx,
                 ))
             })
-            .trigger_with_tooltip(
-                Button::new("project_name_trigger", display_name)
-                    .label_size(LabelSize::Small)
-                    .tab_index(0isize)
-                    .when(self.worktree_count(cx) > 1, |this| {
-                        this.end_icon(
-                            Icon::new(IconName::ChevronDown)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
-                    })
-                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                    .when(!is_project_selected, |s| s.color(Color::Muted)),
-                move |_window, cx| {
-                    Tooltip::for_action("Recent Projects", &zed_actions::OpenRecent::default(), cx)
-                },
-            )
+            .trigger(self.project_name_trigger(display_name, is_project_selected, cx))
             .anchor(gpui::Anchor::TopLeft)
             .into_any_element()
+    }
+
+    fn project_name_trigger(
+        &self,
+        display_name: String,
+        is_project_selected: bool,
+        cx: &App,
+    ) -> ChromeButton {
+        ChromeButton::label("project_name_trigger", display_name)
+            .height(PROJECT_NAME_HEIGHT)
+            .horizontal_padding(PROJECT_NAME_HORIZONTAL_PADDING)
+            .corner_radius(PROJECT_NAME_CORNER_RADIUS)
+            .when(!is_project_selected, |this| {
+                this.color(Chrome::title_bar_foreground(cx).opacity(0.75))
+            })
+            .when(self.worktree_count(cx) > 1, |this| {
+                this.end_icon(IconName::ChevronDown)
+            })
+            .tab_index(0isize)
+            .tooltip(|_window, cx| {
+                Tooltip::for_action("Recent Projects", &zed_actions::OpenRecent::default(), cx)
+            })
     }
 
     fn render_recent_projects_popover(
@@ -889,23 +1049,7 @@ impl TitleBar {
                     cx,
                 ))
             })
-            .trigger_with_tooltip(
-                Button::new("project_name_trigger", display_name)
-                    .label_size(LabelSize::Small)
-                    .tab_index(0isize)
-                    .when(self.worktree_count(cx) > 1, |this| {
-                        this.end_icon(
-                            Icon::new(IconName::ChevronDown)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
-                    })
-                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                    .when(!is_project_selected, |s| s.color(Color::Muted)),
-                move |_window, cx| {
-                    Tooltip::for_action("Recent Projects", &zed_actions::OpenRecent::default(), cx)
-                },
-            )
+            .trigger(self.project_name_trigger(display_name, is_project_selected, cx))
             .anchor(gpui::Anchor::TopLeft)
     }
 

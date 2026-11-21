@@ -153,9 +153,10 @@ impl TitleBar {
         let project_id = self.project.read(cx).remote_id();
         let workspace = self.workspace.upgrade();
 
+        // Sized to its faces: it sits in the right-hand group of the title bar,
+        // where a full-width strip would cover the controls beside it.
         h_flex()
             .id("collaborator-list")
-            .w_full()
             .gap_1()
             .overflow_x_scroll()
             .when_some(
