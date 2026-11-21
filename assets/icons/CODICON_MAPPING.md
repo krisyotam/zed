@@ -194,3 +194,41 @@ their path coordinates scaled by 2/3, as the icon font does.
 | `file_icons/chevron_up.svg` | `chevron-up` |
 | `file_icons/folder.svg` | `folder` |
 | `file_icons/folder_open.svg` | `folder-opened` |
+
+Additional completion aliases follow the package mapping: method, function and
+constructor share `symbol-method`; module uses `symbol-namespace`; unit uses
+`symbol-ruler`; value uses `symbol-enum`; struct uses `symbol-structure`;
+type-parameter uses `symbol-parameter`; reference uses `go-to-file`; text uses
+`symbol-key`. Snippets and folders reuse the mapped `text_snippet.svg` and
+`folder.svg` artwork above.
+
+| Zed icon file | Codicon |
+|---|---|
+| `layout_panel.svg` | `layout-panel` |
+| `layout_panel_off.svg` | `layout-panel-off` |
+| `list_selection.svg` | `list-selection` |
+| `symbol_class.svg` | `symbol-class` |
+| `symbol_color.svg` | `symbol-color` |
+| `symbol_constant.svg` | `symbol-constant` |
+| `symbol_enum.svg` | `symbol-enum` |
+| `symbol_enum_member.svg` | `symbol-enum-member` |
+| `symbol_event.svg` | `symbol-event` |
+| `symbol_field.svg` | `symbol-field` |
+| `symbol_file.svg` | `symbol-file` |
+| `symbol_interface.svg` | `symbol-interface` |
+| `symbol_keyword.svg` | `symbol-keyword` |
+| `symbol_method.svg` | `symbol-method` |
+| `symbol_namespace.svg` | `symbol-namespace` |
+| `symbol_operator.svg` | `symbol-operator` |
+| `symbol_parameter.svg` | `symbol-parameter` |
+| `symbol_property.svg` | `symbol-property` |
+| `symbol_ruler.svg` | `symbol-ruler` |
+| `symbol_structure.svg` | `symbol-structure` |
+| `symbol_variable.svg` | `symbol-variable` |
+| `symbol_reference.svg` | `go-to-file` |
+| `symbol_text.svg` | `symbol-key` |
+
+The two `threads_sidebar_left_*` assets derive from the listed official
+Codicons with the strip edge moved from x=7 to x=5 (and the closed interior
+edge from x=6 to x=4), matching the narrower strip in the reference. Keep
+these coordinate adjustments when redoing the conversion.

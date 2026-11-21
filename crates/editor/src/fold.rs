@@ -57,16 +57,29 @@ impl EditorSnapshot {
 
         if folded || (is_foldable && (row_contains_cursor || self.gutter_hovered)) {
             Some(
-                Disclosure::new(("gutter_crease", buffer_row.0), !folded)
-                    .toggle_state(folded)
-                    .on_click(window.listener_for(&editor, move |this, _e, window, cx| {
-                        if folded {
-                            this.unfold_at(buffer_row, window, cx);
-                        } else {
-                            this.fold_at(buffer_row, window, cx);
-                        }
-                    }))
-                    .into_any_element(),
+                IconButton::new(
+                    ("gutter_crease", buffer_row.0),
+                    if folded {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronDown
+                    },
+                )
+                .icon_size(IconSize::Custom(rems(
+                    ui::Chrome::ICON_SIZE / window.rem_size(),
+                )))
+                .icon_color(Color::Custom(cx.theme().colors().icon_muted))
+                .style(ButtonStyle::Transparent)
+                .aria_label(if folded { "Expand" } else { "Collapse" })
+                .aria_expanded(!folded)
+                .on_click(window.listener_for(&editor, move |this, _e, window, cx| {
+                    if folded {
+                        this.unfold_at(buffer_row, window, cx);
+                    } else {
+                        this.fold_at(buffer_row, window, cx);
+                    }
+                }))
+                .into_any_element(),
             )
         } else {
             None

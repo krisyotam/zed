@@ -30,8 +30,8 @@ use command_palette_hooks::CommandPaletteFilter;
 use gpui::{
     Action, Anchor, Animation, AnimationExt, AnyElement, App, Context, Element, Entity, EntityId,
     Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, TaskExt, Transformation, WeakEntity, Window,
-    actions, div, percentage, pulsating_between,
+    StatefulInteractiveElement, Styled, Subscription, TaskExt, WeakEntity, Window, actions, div,
+    pulsating_between,
 };
 use onboarding_banner::OnboardingBanner;
 use project::{
@@ -628,16 +628,14 @@ impl TitleBar {
         let workspace_entity = self.workspace.upgrade()?;
         let is_bottom_dock_open = workspace_entity.read(cx).bottom_dock().read(cx).is_open();
 
-        // The left dock icon turned a quarter so its filled strip sits at the bottom.
         let toggle_bottom_dock = ChromeButton::icon(
             "title-bar-toggle-bottom-dock",
             if is_bottom_dock_open {
-                IconName::ThreadsSidebarLeftOpen
+                IconName::LayoutPanel
             } else {
-                IconName::ThreadsSidebarLeftClosed
+                IconName::LayoutPanelOff
             },
         )
-        .icon_transformation(Transformation::rotate(percentage(0.75)))
         .aria_label("Toggle Bottom Dock")
         .tooltip(|_window, cx| {
             Tooltip::for_action("Toggle Bottom Dock", &workspace::ToggleBottomDock, cx)

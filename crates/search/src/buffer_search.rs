@@ -382,7 +382,7 @@ impl Render for BufferSearchBar {
                 this.child(
                     widget_icon_button(
                         "buffer-search-bar-toggle-search-selection-button",
-                        IconName::Menu,
+                        IconName::ListSelection,
                         WIDGET_BUTTON_SIZE,
                         WIDGET_BUTTON_RADIUS,
                         self.selection_search_enabled

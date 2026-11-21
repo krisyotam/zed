@@ -1109,9 +1109,9 @@ impl CompletionsMenu {
                             )),
                         };
 
-                        let kind_icon_slot = completion.kind().and_then(|kind| {
-                            render_completion_kind_icon(kind, is_selected, &style, window, cx)
-                        });
+                        let kind_icon_slot = completion
+                            .kind()
+                            .and_then(|kind| render_completion_kind_icon(kind, window, cx));
 
                         let start_slot = match (kind_letter_slot, icon_or_color_slot) {
                             (Some(letter), Some(icon_or_color)) => Some(
@@ -1639,43 +1639,45 @@ fn render_completion_kind_letter(
         .into_any_element()
 }
 
-/// The kind icon at the start of a completion row, for the kinds whose
-/// Codicon exists among the interface icons (the cube of functions and
-/// methods). Other kinds leave the icon column empty.
 fn render_completion_kind_icon(
     kind: CompletionItemKind,
-    is_selected: bool,
-    style: &EditorStyle,
     window: &Window,
     cx: &App,
 ) -> Option<AnyElement> {
-    if !matches!(
-        kind,
-        CompletionItemKind::METHOD | CompletionItemKind::FUNCTION | CompletionItemKind::CONSTRUCTOR
-    ) {
-        return None;
-    }
-
-    let color = if is_selected {
-        cx.theme().colors().text
-    } else {
-        completion_kind_highlight_name(kind)
-            .and_then(|name| {
-                style.syntax.style_for_name(name).or_else(|| {
-                    let (parent, _) = name.rsplit_once('.')?;
-                    style.syntax.style_for_name(parent)
-                })
-            })
-            .and_then(|highlight| highlight.color)
-            .unwrap_or(cx.theme().colors().icon_muted)
+    let icon = match kind {
+        CompletionItemKind::TEXT => IconName::SymbolText,
+        CompletionItemKind::METHOD
+        | CompletionItemKind::FUNCTION
+        | CompletionItemKind::CONSTRUCTOR => IconName::SymbolMethod,
+        CompletionItemKind::FIELD => IconName::SymbolField,
+        CompletionItemKind::VARIABLE => IconName::SymbolVariable,
+        CompletionItemKind::CLASS => IconName::SymbolClass,
+        CompletionItemKind::INTERFACE => IconName::SymbolInterface,
+        CompletionItemKind::MODULE => IconName::SymbolNamespace,
+        CompletionItemKind::PROPERTY => IconName::SymbolProperty,
+        CompletionItemKind::UNIT => IconName::SymbolRuler,
+        CompletionItemKind::VALUE | CompletionItemKind::ENUM => IconName::SymbolEnum,
+        CompletionItemKind::KEYWORD => IconName::SymbolKeyword,
+        CompletionItemKind::SNIPPET => IconName::TextSnippet,
+        CompletionItemKind::COLOR => IconName::SymbolColor,
+        CompletionItemKind::FILE => IconName::SymbolFile,
+        CompletionItemKind::REFERENCE => IconName::SymbolReference,
+        CompletionItemKind::FOLDER => IconName::Folder,
+        CompletionItemKind::ENUM_MEMBER => IconName::SymbolEnumMember,
+        CompletionItemKind::CONSTANT => IconName::SymbolConstant,
+        CompletionItemKind::STRUCT => IconName::SymbolStructure,
+        CompletionItemKind::EVENT => IconName::SymbolEvent,
+        CompletionItemKind::OPERATOR => IconName::SymbolOperator,
+        CompletionItemKind::TYPE_PARAMETER => IconName::SymbolParameter,
+        _ => return None,
     };
 
     Some(
-        Icon::new(IconName::Box)
+        Icon::new(icon)
             .size(IconSize::Custom(rems(
-                COMPLETION_ICON_SIZE / window.rem_size(),
+                ui::Chrome::ICON_SIZE / window.rem_size(),
             )))
-            .color(Color::Custom(color))
+            .color(Color::Custom(cx.theme().colors().icon_muted))
             .into_any_element(),
     )
 }

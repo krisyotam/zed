@@ -49,9 +49,9 @@ use settings::{Settings, SettingsStore};
 use theme::SyntaxTheme;
 use theme_settings::ThemeSettings;
 use ui::{
-    ContextMenu, FluentBuilder, HighlightedLabel, IconButton, IconButtonShape, IndentGuideColors,
-    IndentGuideLayout, KeyBinding, ListItem, ScrollAxes, Scrollbars, Tab, Tooltip, WithScrollbar,
-    prelude::*,
+    Chrome, ContextMenu, FluentBuilder, HighlightedLabel, IconButton, IconButtonShape,
+    IndentGuideColors, IndentGuideLayout, KeyBinding, ListItem, ScrollAxes, Scrollbars, Tab,
+    Tooltip, WithScrollbar, prelude::*,
 };
 use util::{RangeExt, ResultExt, TryFutureExt, debug_panic, rel_path::RelPath};
 use workspace::{
@@ -115,6 +115,7 @@ pub struct OutlinePanel {
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
     active: bool,
+    embedded: bool,
     pinned: bool,
     scroll_handle: UniformListScrollHandle,
     rendered_entries_len: usize,
@@ -665,6 +666,16 @@ pub fn init(cx: &mut App) {
 }
 
 impl OutlinePanel {
+    pub fn new_embedded(
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Entity<Self> {
+        let panel = Self::new(workspace, None, window, cx);
+        panel.update(cx, |panel, _| panel.embedded = true);
+        panel
+    }
+
     pub async fn load(
         workspace: WeakEntity<Workspace>,
         mut cx: AsyncWindowContext,
@@ -858,6 +869,7 @@ impl OutlinePanel {
             let mut outline_panel = Self {
                 mode: ItemsDisplayMode::Outline,
                 active: serialized.and_then(|s| s.active).unwrap_or(false),
+                embedded: false,
                 pinned: false,
                 workspace: workspace_handle,
                 project,
@@ -912,6 +924,9 @@ impl OutlinePanel {
     }
 
     fn serialize(&mut self, cx: &mut Context<Self>) {
+        if self.embedded {
+            return;
+        }
         let Some(serialization_key) = self
             .workspace
             .read_with(cx, |workspace, _| {
@@ -1011,7 +1026,13 @@ impl OutlinePanel {
     }
 
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
-        if self.filter_editor.focus_handle(cx).is_focused(window) {
+        if self.embedded {
+            if self.context_menu.is_none()
+                && let Some(editor) = self.active_editor()
+            {
+                editor.focus_handle(cx).focus(window, cx);
+            }
+        } else if self.filter_editor.focus_handle(cx).is_focused(window) {
             self.focus_handle.focus(window, cx);
         } else {
             self.filter_editor.focus_handle(cx).focus(window, cx);
@@ -2285,14 +2306,25 @@ impl OutlinePanel {
             outline.range, &outline.text,
         )));
 
-        let label_element = outline::render_item(
-            &outline,
-            string_match
-                .map(|string_match| string_match.ranges().collect::<Vec<_>>())
-                .unwrap_or_default(),
-            cx,
-        )
-        .into_any_element();
+        let label_element = if self.embedded {
+            Label::new(outline.text.clone())
+                .single_line()
+                .size(LabelSize::Custom(rems_for_pixels(
+                    Chrome::TEXT_SIZE,
+                    window,
+                )))
+                .color(Color::Custom(Chrome::sidebar_foreground(cx)))
+                .into_any_element()
+        } else {
+            outline::render_item(
+                &outline,
+                string_match
+                    .map(|string_match| string_match.ranges().collect::<Vec<_>>())
+                    .unwrap_or_default(),
+                cx,
+            )
+            .into_any_element()
+        };
 
         let is_active = match self.selected_entry() {
             Some(PanelEntry::Outline(OutlineEntry::Outline(selected))) => outline == selected,
@@ -2316,7 +2348,14 @@ impl OutlinePanel {
             FileIcons::get_chevron_icon(is_expanded, cx)
                 .map(|icon_path| {
                     Icon::from_path(icon_path)
-                        .color(entry_label_color(is_active))
+                        .when(self.embedded, |icon| {
+                            icon.size(IconSize::Custom(rems_for_pixels(Chrome::ICON_SIZE, window)))
+                        })
+                        .color(if self.embedded {
+                            Color::Custom(Chrome::sidebar_foreground(cx))
+                        } else {
+                            entry_label_color(is_active)
+                        })
                         .into_any_element()
                 })
                 .unwrap_or_else(empty_icon)
@@ -2652,7 +2691,33 @@ impl OutlinePanel {
                 })
             })
             .cursor_pointer()
-            .child(
+            .child(if self.embedded {
+                h_flex()
+                    .w_full()
+                    .h(Chrome::ROW_HEIGHT)
+                    .pl(px(2.) + px(8.) * depth as f32)
+                    .child(
+                        h_flex()
+                            .w(Chrome::ICON_SIZE)
+                            .flex_none()
+                            .justify_center()
+                            .child(icon_element),
+                    )
+                    .child(div().ml(px(2.)).child(label_element))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |outline_panel, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            outline_panel.deploy_context_menu(
+                                event.position,
+                                rendered_entry.clone(),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .into_any_element()
+            } else {
                 ListItem::new(item_id)
                     .indent_level(depth)
                     .indent_step_size(px(settings.indent_size))
@@ -2674,21 +2739,30 @@ impl OutlinePanel {
                                 cx,
                             )
                         },
-                    )),
-            )
-            .border_1()
-            .border_r_2()
+                    ))
+                    .into_any_element()
+            })
+            .when(!self.embedded, |row| row.border_1().border_r_2())
+            .when(self.embedded && is_active, |row| {
+                row.bg(if self.focus_handle.contains_focused(window, cx) {
+                    Chrome::selected_background(cx)
+                } else {
+                    Chrome::hover_background(cx)
+                })
+            })
             .rounded_none()
             .hover(|style| {
                 if is_active {
                     style
                 } else {
                     let hover_color = cx.theme().colors().ghost_element_hover;
-                    style.bg(hover_color).border_color(hover_color)
+                    style
+                        .bg(hover_color)
+                        .when(!self.embedded, |style| style.border_color(hover_color))
                 }
             })
             .when(
-                is_active && self.focus_handle.contains_focused(window, cx),
+                !self.embedded && is_active && self.focus_handle.contains_focused(window, cx),
                 |div| div.border_color(cx.theme().colors().panel_focused_border),
             )
     }
@@ -3631,8 +3705,32 @@ impl OutlinePanel {
             let (new_cached_entries, max_width_item_index) = new_cached_entries.await;
             outline_panel
                 .update_in(cx, |outline_panel, window, cx| {
+                    let mut new_cached_entries = new_cached_entries;
+                    if outline_panel.embedded {
+                        new_cached_entries.retain_mut(|entry| {
+                            if let PanelEntry::Outline(OutlineEntry::Outline(outline)) =
+                                &entry.entry
+                            {
+                                entry.depth = outline.depth;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    }
                     outline_panel.cached_entries = new_cached_entries;
-                    outline_panel.max_width_item_index = max_width_item_index;
+                    outline_panel.max_width_item_index = if outline_panel.embedded {
+                        outline_panel
+                            .cached_entries
+                            .iter()
+                            .enumerate()
+                            .max_by_key(|(_, entry)| {
+                                outline_panel.width_estimate(entry.depth, &entry.entry, cx)
+                            })
+                            .map(|(index, _)| index)
+                    } else {
+                        max_width_item_index
+                    };
                     if (outline_panel.selected_entry.is_invalidated()
                         || matches!(outline_panel.selected_entry, SelectedEntry::None))
                         && let Some(new_selected_entry) =
@@ -4228,7 +4326,7 @@ impl OutlinePanel {
         window: &mut Window,
         cx: &mut Context<OutlinePanel>,
     ) -> bool {
-        if !self.active {
+        if self.embedded || !self.active {
             return false;
         }
 
@@ -4631,40 +4729,43 @@ impl OutlinePanel {
                 .flex_1()
                 .justify_center()
                 .size_full()
-                .child(h_flex().justify_center().child(Label::new(header)))
-                .when_some(query, |panel, query| {
-                    panel.child(
-                        h_flex()
-                            .px_0p5()
-                            .justify_center()
-                            .bg(cx.theme().colors().element_selected.opacity(0.2))
-                            .child(Label::new(query)),
-                    )
-                })
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .justify_center()
-                        .child(Label::new("Toggle Panel With").color(Color::Muted))
-                        .child({
-                            let key_binding = match self.position(window, cx) {
-                                DockPosition::Left => {
-                                    KeyBinding::for_action(&workspace::ToggleLeftDock, cx)
-                                        .into_any_element()
-                                }
-                                DockPosition::Bottom => {
-                                    KeyBinding::for_action(&workspace::ToggleBottomDock, cx)
-                                        .into_any_element()
-                                }
-                                DockPosition::Right => {
-                                    KeyBinding::for_action(&workspace::ToggleRightDock, cx)
-                                        .into_any_element()
-                                }
-                            };
+                .when(!self.embedded, |contents| {
+                    contents
+                        .child(h_flex().justify_center().child(Label::new(header)))
+                        .when_some(query, |panel, query| {
+                            panel.child(
+                                h_flex()
+                                    .px_0p5()
+                                    .justify_center()
+                                    .bg(cx.theme().colors().element_selected.opacity(0.2))
+                                    .child(Label::new(query)),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .justify_center()
+                                .child(Label::new("Toggle Panel With").color(Color::Muted))
+                                .child({
+                                    let key_binding = match self.position(window, cx) {
+                                        DockPosition::Left => {
+                                            KeyBinding::for_action(&workspace::ToggleLeftDock, cx)
+                                                .into_any_element()
+                                        }
+                                        DockPosition::Bottom => {
+                                            KeyBinding::for_action(&workspace::ToggleBottomDock, cx)
+                                                .into_any_element()
+                                        }
+                                        DockPosition::Right => {
+                                            KeyBinding::for_action(&workspace::ToggleRightDock, cx)
+                                                .into_any_element()
+                                        }
+                                    };
 
-                            key_binding
-                        }),
-                )
+                                    key_binding
+                                }),
+                        )
+                })
         } else {
             let list_contents = {
                 let items_len = self.cached_entries.len();
@@ -5073,8 +5174,13 @@ impl Render for OutlinePanel {
         let query = self.query(cx);
         let pinned = self.pinned;
         let settings = OutlinePanelSettings::get_global(cx);
-        let indent_size = settings.indent_size;
-        let show_indent_guides = settings.indent_guides.show == ShowIndentGuides::Always;
+        let indent_size = if self.embedded {
+            8.
+        } else {
+            settings.indent_size
+        };
+        let show_indent_guides =
+            !self.embedded && settings.indent_guides.show == ShowIndentGuides::Always;
 
         let search_query = match &self.mode {
             ItemsDisplayMode::Search(search_query) => Some(search_query),
@@ -5134,7 +5240,9 @@ impl Render for OutlinePanel {
                 }),
             )
             .track_focus(&self.focus_handle)
-            .child(self.render_filter_footer(pinned, cx))
+            .when(!self.embedded, |panel| {
+                panel.child(self.render_filter_footer(pinned, cx))
+            })
             .when_some(search_query_text, |outline_panel, query_text| {
                 outline_panel.child(
                     h_flex()

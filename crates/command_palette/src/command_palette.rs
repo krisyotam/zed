@@ -659,6 +659,8 @@ impl PickerDelegate for CommandPaletteDelegate {
     ) -> Option<Self::ListItem> {
         let matching_command = self.matches.get(ix)?;
         let command = self.commands.get(matching_command.candidate_id)?;
+        let (display_name, highlight_positions) =
+            title_case_palette_name(&command.name, &matching_command.positions);
 
         // Cursor labels the groups of an empty query at their first row.
         let group_label = if ix == 0 && self.first_other_command_index().is_some() {
@@ -699,10 +701,10 @@ impl PickerDelegate for CommandPaletteDelegate {
                         .w_full()
                         .gap_1()
                         .child(
-                            div().flex_1().min_w_0().child(HighlightedLabel::new(
-                                command.name.clone(),
-                                matching_command.positions.clone(),
-                            )),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(HighlightedLabel::new(display_name, highlight_positions)),
                         )
                         .child(key_binding)
                         .when_some(group_label, |this, group_label| {
@@ -718,6 +720,63 @@ impl PickerDelegate for CommandPaletteDelegate {
                 ),
         )
     }
+}
+
+fn title_case_palette_name(name: &str, positions: &[usize]) -> (String, Vec<usize>) {
+    let mut display_name = String::with_capacity(name.len());
+    let mut highlight_positions = Vec::with_capacity(positions.len());
+    let mut first_word = true;
+    let mut source_offset = 0;
+
+    for segment in name.split_inclusive(char::is_whitespace) {
+        let word = segment.trim_end_matches(char::is_whitespace);
+        let capitalize = first_word
+            || !matches!(
+                word,
+                "a" | "an"
+                    | "and"
+                    | "as"
+                    | "at"
+                    | "but"
+                    | "by"
+                    | "for"
+                    | "from"
+                    | "in"
+                    | "nor"
+                    | "of"
+                    | "on"
+                    | "or"
+                    | "per"
+                    | "the"
+                    | "to"
+                    | "via"
+                    | "with"
+            );
+
+        for (index, character) in segment.char_indices() {
+            let highlighted = positions.contains(&(source_offset + index));
+            if index == 0 && capitalize {
+                for uppercase_character in character.to_uppercase() {
+                    if highlighted {
+                        highlight_positions.push(display_name.len());
+                    }
+                    display_name.push(uppercase_character);
+                }
+            } else {
+                if highlighted {
+                    highlight_positions.push(display_name.len());
+                }
+                display_name.push(character);
+            }
+        }
+
+        if !word.is_empty() {
+            first_word = word.ends_with(':');
+        }
+        source_offset += segment.len();
+    }
+
+    (display_name, highlight_positions)
 }
 
 pub fn humanize_action_name(name: &str) -> String {

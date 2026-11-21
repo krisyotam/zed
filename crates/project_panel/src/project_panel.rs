@@ -13,6 +13,7 @@ use feature_flags::{FeatureFlagAppExt, ProjectPanelUndoRedoFeatureFlag};
 use file_icons::FileIcons;
 use fs::TrashId;
 use git;
+use git::repository::{LogOrder, LogSource, RepoPath};
 use git::status::GitSummary;
 use git_ui;
 use git_ui::file_diff_view::FileDiffView;
@@ -30,10 +31,14 @@ use language::DiagnosticSeverity;
 use markdown_preview::markdown_preview_view::MarkdownPreviewView;
 use menu::{Confirm, SelectFirst, SelectLast, SelectNext, SelectPrevious};
 use notifications::status_toast::StatusToast;
+use outline_panel::OutlinePanel;
 use project::{
     Entry, EntryKind, Fs, GitEntry, GitEntryRef, GitTraversal, Project, ProjectEntryId,
     ProjectPath, Worktree, WorktreeId,
-    git_store::{GitStoreEvent, RepositoryEvent, git_traversal::ChildEntriesGitIter},
+    git_store::{
+        CommitDataState, GitStoreEvent, Repository, RepositoryEvent,
+        git_traversal::ChildEntriesGitIter,
+    },
     project_settings::GoToDiagnosticSeverityFilter,
 };
 use project_panel_settings::ProjectPanelSettings;
@@ -158,6 +163,13 @@ pub struct ProjectPanel {
     /// Whether the section header that stands in for the hidden root entry
     /// (`hide_root` with a single worktree) has collapsed the whole tree.
     hidden_root_collapsed: bool,
+    outline: Entity<OutlinePanel>,
+    outline_expanded: bool,
+    timeline_expanded: bool,
+    timeline_scroll_handle: UniformListScrollHandle,
+    timeline_target: Option<(Entity<Repository>, RepoPath)>,
+    timeline_repository_subscription: Option<Subscription>,
+    timeline_error: Option<SharedString>,
     hover_expand_task: Option<Task<()>>,
     previous_drag_position: Option<Point<Pixels>>,
     sticky_items_count: usize,
@@ -699,6 +711,7 @@ impl ProjectPanel {
         let project = workspace.project().clone();
         let git_store = project.read(cx).git_store().clone();
         let path_style = project.read(cx).path_style(cx);
+        let outline = OutlinePanel::new_embedded(workspace, window, cx);
         let project_panel = cx.new(|cx| {
             let focus_handle = cx.focus_handle();
             cx.on_focus(&focus_handle, window, Self::focus_in).detach();
@@ -713,10 +726,26 @@ impl ProjectPanel {
                         this.update_visible_entries(None, false, false, window, cx);
                         cx.notify();
                     }
+                    GitStoreEvent::RepositoryUpdated(
+                        _,
+                        RepositoryEvent::GraphEvent(..)
+                        | RepositoryEvent::HeadChanged
+                        | RepositoryEvent::BranchListChanged,
+                        _,
+                    ) if this.timeline_expanded => cx.notify(),
                     _ => {}
                 },
             )
             .detach();
+
+            if let Some(workspace) = workspace.weak_handle().upgrade() {
+                cx.subscribe(&workspace, |_, _, event, cx| {
+                    if matches!(event, workspace::Event::ActiveItemChanged) {
+                        cx.notify();
+                    }
+                })
+                .detach();
+            }
 
             cx.subscribe_in(
                 &project,
@@ -889,6 +918,13 @@ impl ProjectPanel {
                 scroll_handle,
                 mouse_down: false,
                 hidden_root_collapsed: false,
+                outline,
+                outline_expanded: false,
+                timeline_expanded: false,
+                timeline_scroll_handle: UniformListScrollHandle::new(),
+                timeline_target: None,
+                timeline_repository_subscription: None,
+                timeline_error: None,
                 hover_expand_task: None,
                 previous_drag_position: None,
                 sticky_items_count: 0,
@@ -6875,17 +6911,17 @@ impl ProjectPanel {
         None
     }
 
-    /// The section header that names the project when `hide_root` keeps the
-    /// root entry out of the list. Clicking it folds the whole tree away.
-    fn render_hidden_root_header(
+    fn render_section_header(
         &self,
-        root_name: SharedString,
+        id: &'static str,
+        title: SharedString,
+        collapsed: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let color = Color::Custom(Chrome::section_header_foreground(cx));
         h_flex()
-            .id("project-panel-root-header")
+            .id(id)
             .flex_none()
             .w_full()
             .h(Chrome::SECTION_HEADER_HEIGHT)
@@ -6893,7 +6929,7 @@ impl ProjectPanel {
             .bg(cx.theme().colors().panel_background)
             .cursor_pointer()
             .child(
-                Icon::new(if self.hidden_root_collapsed {
+                Icon::new(if collapsed {
                     IconName::ChevronRight
                 } else {
                     IconName::ChevronDown
@@ -6903,7 +6939,7 @@ impl ProjectPanel {
             )
             .child(
                 div().ml(SECTION_HEADER_CHEVRON_LABEL_GAP).child(
-                    Label::new(root_name)
+                    Label::new(title)
                         .single_line()
                         .size(LabelSize::Custom(rems_for_pixels(
                             Chrome::SECTION_HEADER_TEXT_SIZE,
@@ -6913,20 +6949,239 @@ impl ProjectPanel {
                         .color(color),
                 ),
             )
-            .on_click(cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
-                this.hidden_root_collapsed = !this.hidden_root_collapsed;
-                this.update_visible_entries(None, false, false, window, cx);
-                window.focus(&this.focus_handle, cx);
-                cx.notify();
-            }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    if let Some(entry_id) = this.state.last_worktree_root_id {
-                        this.deploy_context_menu(event.position, entry_id, window, cx);
-                    }
-                }),
+    }
+
+    /// The section header that names the project when `hide_root` keeps the
+    /// root entry out of the list. Clicking it folds the whole tree away.
+    fn render_hidden_root_header(
+        &self,
+        root_name: SharedString,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        self.render_section_header(
+            "project-panel-root-header",
+            root_name,
+            self.hidden_root_collapsed,
+            window,
+            cx,
+        )
+        .on_click(cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
+            this.hidden_root_collapsed = !this.hidden_root_collapsed;
+            this.update_visible_entries(None, false, false, window, cx);
+            window.focus(&this.focus_handle, cx);
+            cx.notify();
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                if let Some(entry_id) = this.state.last_worktree_root_id {
+                    this.deploy_context_menu(event.position, entry_id, window, cx);
+                }
+            }),
+        )
+    }
+
+    fn render_outline_section(&self, window: &Window, cx: &Context<Self>) -> Div {
+        v_flex()
+            .w_full()
+            .flex_none()
+            .overflow_hidden()
+            .when(self.outline_expanded, |section| {
+                section.h(gpui::relative(1. / 3.)).min_h(px(120.))
+            })
+            .child(
+                self.render_section_header(
+                    "project-panel-outline-header",
+                    "OUTLINE".into(),
+                    !self.outline_expanded,
+                    window,
+                    cx,
+                )
+                .border_t_1()
+                .border_color(Chrome::divider(cx))
+                .on_click(cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
+                    this.outline_expanded = !this.outline_expanded;
+                    window.focus(&this.focus_handle, cx);
+                    this.outline.update(cx, |outline, cx| {
+                        outline.set_active(this.outline_expanded, window, cx);
+                    });
+                    cx.notify();
+                })),
             )
+            .when(self.outline_expanded, |section| {
+                section.child(div().flex_1().min_h_0().child(self.outline.clone()))
+            })
+    }
+
+    fn render_timeline(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let target = self.workspace.upgrade().and_then(|workspace| {
+            let editor = workspace.read(cx).active_item_as::<Editor>(cx)?;
+            let editor = editor.read(cx);
+            let file = editor.file_at(editor.selections.newest_anchor().head(), cx)?;
+            let project_path = ProjectPath {
+                worktree_id: file.worktree_id(cx),
+                path: file.path().clone(),
+            };
+            self.project
+                .read(cx)
+                .git_store()
+                .read(cx)
+                .repository_and_path_for_project_path(&project_path, cx)
+        });
+        if self.timeline_target != target {
+            self.timeline_scroll_handle = UniformListScrollHandle::new();
+            self.timeline_error = None;
+            self.timeline_repository_subscription = target
+                .as_ref()
+                .map(|(repository, _)| cx.observe(repository, |_, _, cx| cx.notify()));
+            self.timeline_target = target;
+        }
+        let Some((repository, path)) = self.timeline_target.clone() else {
+            return div().into_any_element();
+        };
+        let (commits, error) = repository.update(cx, |repository, cx| {
+            let response = repository.graph_data(
+                LogSource::Path(path.clone()),
+                LogOrder::DateOrder,
+                0..usize::MAX,
+                cx,
+            );
+            (response.commits.to_vec(), response.error)
+        });
+        if self.timeline_error != error {
+            self.timeline_error = error.clone();
+            if let Some(error) = error {
+                self.workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.show_error(
+                            anyhow::anyhow!("Failed to load file history: {error}"),
+                            cx,
+                        );
+                    })
+                    .log_err();
+            }
+        }
+        let workspace = self.workspace.clone();
+        uniform_list(
+            "project-panel-timeline",
+            commits.len(),
+            cx.processor(move |_, range: Range<usize>, window, cx| {
+                commits
+                    .get(range)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|commit| {
+                        let data = repository.update(cx, |repository, cx| {
+                            match repository.fetch_commit_data(commit.sha, false, cx) {
+                                CommitDataState::Loaded(data) => Some(data.clone()),
+                                CommitDataState::Loading(_) => None,
+                            }
+                        });
+                        let subject = data
+                            .as_ref()
+                            .map(|data| data.subject.clone())
+                            .unwrap_or_default();
+                        let relative_time = data
+                            .as_ref()
+                            .and_then(|data| {
+                                time::OffsetDateTime::from_unix_timestamp(data.commit_timestamp)
+                                    .ok()
+                            })
+                            .map(|timestamp| {
+                                time_format::format_local_timestamp(
+                                    timestamp,
+                                    time::OffsetDateTime::now_utc(),
+                                    time_format::TimestampFormat::Relative,
+                                )
+                            })
+                            .unwrap_or_default();
+                        let commit_sha = commit.sha.to_string();
+                        let repository = repository.downgrade();
+                        let workspace = workspace.clone();
+                        let path = path.clone();
+                        h_flex()
+                            .id(SharedString::from(commit_sha.clone()))
+                            .w_full()
+                            .h(Chrome::ROW_HEIGHT)
+                            .pl(px(20.))
+                            .pr(px(8.))
+                            .gap(px(8.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(Chrome::hover_background(cx)))
+                            .child(
+                                div().flex_1().min_w_0().overflow_hidden().child(
+                                    Label::new(subject)
+                                        .single_line()
+                                        .size(LabelSize::Custom(rems_for_pixels(
+                                            Chrome::TEXT_SIZE,
+                                            window,
+                                        )))
+                                        .color(Color::Custom(Chrome::sidebar_foreground(cx))),
+                                ),
+                            )
+                            .child(
+                                Label::new(relative_time)
+                                    .flex_none()
+                                    .single_line()
+                                    .size(LabelSize::Custom(rems_for_pixels(
+                                        Chrome::STATUS_TEXT_SIZE,
+                                        window,
+                                    )))
+                                    .color(Color::Muted),
+                            )
+                            .on_click(move |_, window, cx| {
+                                git_ui::commit_view::CommitView::open(
+                                    commit_sha.clone(),
+                                    repository.clone(),
+                                    workspace.clone(),
+                                    None,
+                                    Some(path.clone()),
+                                    window,
+                                    cx,
+                                );
+                            })
+                    })
+                    .collect()
+            }),
+        )
+        .with_sizing_behavior(ListSizingBehavior::Infer)
+        .track_scroll(&self.timeline_scroll_handle)
+        .size_full()
+        .into_any_element()
+    }
+
+    fn render_timeline_section(
+        &self,
+        contents: Option<AnyElement>,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
+        v_flex()
+            .w_full()
+            .flex_none()
+            .overflow_hidden()
+            .when(self.timeline_expanded, |section| {
+                section.h(gpui::relative(1. / 3.)).min_h(px(120.))
+            })
+            .child(
+                self.render_section_header(
+                    "project-panel-timeline-header",
+                    "TIMELINE".into(),
+                    !self.timeline_expanded,
+                    window,
+                    cx,
+                )
+                .border_t_1()
+                .border_color(Chrome::divider(cx))
+                .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                    this.timeline_expanded = !this.timeline_expanded;
+                    cx.notify();
+                })),
+            )
+            .when_some(contents, |section, contents| {
+                section.child(div().flex_1().min_h_0().child(contents))
+            })
     }
 
     fn render_sticky_entries(
@@ -7073,6 +7328,7 @@ fn item_width_estimate(depth: usize, item_text_chars: usize, is_symlink: bool) -
 
 impl Render for ProjectPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let timeline_contents = self.timeline_expanded.then(|| self.render_timeline(cx));
         let has_worktree = !self.state.visible_entries.is_empty();
         let project = self.project.read(cx);
         let panel_settings = ProjectPanelSettings::get_global(cx);
@@ -7683,6 +7939,8 @@ impl Render for ProjectPanel {
                 .size_full()
                 .children(hidden_root_header)
                 .child(panel_body)
+                .child(self.render_outline_section(window, cx))
+                .child(self.render_timeline_section(timeline_contents, window, cx))
         } else {
             let focus_handle = self.focus_handle(cx);
             let workspace = self.workspace.clone();
