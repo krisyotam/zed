@@ -8,21 +8,26 @@ use client::proto;
 use db::kvp::KeyValueStore;
 
 use gpui::{
-    Action, Anchor, AnyView, App, Axis, Context, Entity, EntityId, EventEmitter, FocusHandle,
-    Focusable, IntoElement, KeyContext, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement,
-    Render, SharedString, StyleRefinement, Styled, Subscription, WeakEntity, Window, deferred, div,
-    px,
+    Action, Anchor, AnyView, App, Axis, ClickEvent, Context, Entity, EntityId, EventEmitter,
+    FocusHandle, Focusable, IntoElement, KeyContext, MouseButton, MouseDownEvent, MouseUpEvent,
+    ParentElement, Render, SharedString, Stateful, StyleRefinement, Styled, Subscription,
+    WeakEntity, Window, deferred, div, px,
 };
 use serde::{Deserialize, Serialize};
 use settings::{Settings, SettingsStore, TerminalDockPosition};
 use std::sync::Arc;
 use ui::{
-    ContextMenu, CountBadge, Divider, DividerColor, IconButton, Tooltip, prelude::*,
+    Chrome, ContextMenu, CountBadge, Divider, DividerColor, IconButton, Tooltip, prelude::*,
     right_click_menu,
 };
 use util::ResultExt as _;
 
 pub(crate) const RESIZE_HANDLE_SIZE: Pixels = px(6.);
+
+const VIEW_SWITCHER_HEIGHT: Pixels = px(35.);
+const VIEW_SWITCHER_BUTTON_SIZE: Pixels = px(26.);
+const VIEW_SWITCHER_BUTTON_MARGIN: Pixels = px(2.);
+const VIEW_SWITCHER_BUTTON_RADIUS: Pixels = px(4.);
 
 pub enum PanelEvent {
     ZoomIn,
@@ -1127,13 +1132,139 @@ impl Dock {
             .flatten()
             .and_then(|json| serde_json::from_str::<PanelSizeState>(&json).log_err())
     }
+
+    fn activate_panel_from_view_switcher(
+        &mut self,
+        panel_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate_panel(panel_index, window, cx);
+        self.set_open(true, window, cx);
+        if let Some(panel) = self.active_panel().cloned() {
+            panel.activation_focus_handle(cx).focus(window, cx);
+        }
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.serialize_workspace(window, cx);
+            })
+            .ok();
+    }
+
+    /// The row of view buttons at the top of the left dock: one per panel docked
+    /// here, then project search and extensions, which open in the center.
+    fn render_view_switcher(&self, window: &Window, cx: &Context<Self>) -> Div {
+        let icon_size = IconSize::Custom(rems(Chrome::ICON_SIZE / window.rem_size()));
+        let panel_buttons = self
+            .panel_entries
+            .iter()
+            .enumerate()
+            .filter_map(|(panel_index, entry)| {
+                let icon = entry.panel.icon(window, cx)?;
+                let tooltip = entry.panel.icon_tooltip(window, cx)?;
+                let action = entry.panel.toggle_action(window, cx);
+                let is_active = Some(panel_index) == self.active_panel_index;
+                Some(
+                    view_switcher_button(
+                        entry.panel.persistent_name(),
+                        icon,
+                        icon_size,
+                        is_active,
+                        cx,
+                    )
+                    .tooltip(move |_window, cx| Tooltip::for_action(tooltip, &*action, cx))
+                    .on_click(cx.listener(
+                        move |dock, _: &ClickEvent, window, cx| {
+                            dock.activate_panel_from_view_switcher(panel_index, window, cx);
+                        },
+                    )),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let search_action = crate::DeploySearch::default();
+        let extensions_action = zed_actions::Extensions::default();
+
+        h_flex()
+            .flex_none()
+            .w_full()
+            .h(VIEW_SWITCHER_HEIGHT)
+            .justify_center()
+            .bg(cx.theme().colors().panel_background)
+            .children(panel_buttons)
+            .child(
+                view_switcher_button(
+                    "view-switcher-search",
+                    IconName::MagnifyingGlass,
+                    icon_size,
+                    false,
+                    cx,
+                )
+                .tooltip({
+                    let action = search_action.clone();
+                    move |_window, cx| Tooltip::for_action("Search", &action, cx)
+                })
+                .on_click(move |_, window, cx| {
+                    window.dispatch_action(search_action.boxed_clone(), cx)
+                }),
+            )
+            .child(
+                view_switcher_button(
+                    "view-switcher-extensions",
+                    IconName::Blocks,
+                    icon_size,
+                    false,
+                    cx,
+                )
+                .tooltip({
+                    let action = extensions_action.clone();
+                    move |_window, cx| Tooltip::for_action("Extensions", &action, cx)
+                })
+                .on_click(move |_, window, cx| {
+                    window.dispatch_action(extensions_action.boxed_clone(), cx)
+                }),
+            )
+    }
+}
+
+fn view_switcher_button(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    icon_size: IconSize,
+    is_active: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let hover_background = Chrome::hover_background(cx);
+    let icon_color = if is_active {
+        cx.theme().colors().text
+    } else {
+        Chrome::sidebar_foreground(cx)
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(VIEW_SWITCHER_BUTTON_SIZE)
+        .m(VIEW_SWITCHER_BUTTON_MARGIN)
+        .rounded(VIEW_SWITCHER_BUTTON_RADIUS)
+        .cursor_pointer()
+        .when(is_active, |this| this.bg(hover_background))
+        .hover(move |style| style.bg(hover_background))
+        .child(
+            Icon::new(icon)
+                .size(icon_size)
+                .color(Color::Custom(icon_color)),
+        )
 }
 
 impl Render for Dock {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dispatch_context = Self::dispatch_context();
         if let Some(entry) = self.visible_entry() {
             let position = self.position;
+            let show_view_switcher = position == DockPosition::Left;
             let create_resize_handle = || {
                 let handle = div()
                     .id("resize-handle")
@@ -1219,12 +1350,29 @@ impl Render for Dock {
                             Axis::Horizontal => this.w_full().h_full(),
                             Axis::Vertical => this.h_full().w_full(),
                         })
-                        .child(
-                            entry
-                                .panel
-                                .to_any()
-                                .cached(StyleRefinement::default().v_flex().size_full()),
-                        ),
+                        .map(|this| {
+                            if show_view_switcher {
+                                this.flex()
+                                    .flex_col()
+                                    .child(self.render_view_switcher(window, cx))
+                                    .child(
+                                        entry.panel.to_any().cached(
+                                            StyleRefinement::default()
+                                                .v_flex()
+                                                .flex_1()
+                                                .min_h_0()
+                                                .w_full(),
+                                        ),
+                                    )
+                            } else {
+                                this.child(
+                                    entry
+                                        .panel
+                                        .to_any()
+                                        .cached(StyleRefinement::default().v_flex().size_full()),
+                                )
+                            }
+                        }),
                 )
                 .when(self.resizable(cx), |this| {
                     this.child(create_resize_handle())

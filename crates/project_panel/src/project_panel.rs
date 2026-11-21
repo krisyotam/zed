@@ -27,8 +27,7 @@ use gpui::{
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseExitEvent, ParentElement,
     PathPromptOptions, Pixels, Point, PromptLevel, Render, ScrollStrategy, Stateful, Styled,
     Subscription, Task, UniformListScrollHandle, WeakEntity, Window, actions, anchored, deferred,
-    div, hsla, linear_color_stop, linear_gradient, point, px, size, transparent_white,
-    uniform_list,
+    div, hsla, linear_color_stop, linear_gradient, point, px, size, uniform_list,
 };
 use language::DiagnosticSeverity;
 use markdown_preview::markdown_preview_view::MarkdownPreviewView;
@@ -62,9 +61,9 @@ use std::{
 };
 use theme_settings::ThemeSettings;
 use ui::{
-    ContextMenu, DecoratedIcon, IconDecoration, IconDecorationKind, IndentGuideColors,
-    IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing, ProjectEmptyState,
-    ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip, WithScrollbar, prelude::*,
+    Chrome, ContextMenu, DecoratedIcon, IconDecoration, IconDecorationKind, IndentGuideColors,
+    IndentGuideLayout, KeyBinding, ProjectEmptyState, ScrollAxes, ScrollableHandle, Scrollbars,
+    StickyCandidate, Tooltip, WithScrollbar, prelude::*,
 };
 use util::{
     ResultExt, TakeUntilExt, TryFutureExt,
@@ -160,6 +159,9 @@ pub struct ProjectPanel {
     // We keep track of the mouse down state on entries so we don't flash the UI
     // in case a user clicks to open a file.
     mouse_down: bool,
+    /// Whether the section header that stands in for the hidden root entry
+    /// (`hide_root` with a single worktree) has collapsed the whole tree.
+    hidden_root_collapsed: bool,
     hover_expand_task: Option<Task<()>>,
     previous_drag_position: Option<Point<Pixels>>,
     sticky_items_count: usize,
@@ -616,10 +618,7 @@ struct DraggedProjectEntryView {
 
 struct ItemColors {
     default: Hsla,
-    hover: Hsla,
     drag_over: Hsla,
-    marked: Hsla,
-    focused: Hsla,
 }
 
 fn get_item_color(is_sticky: bool, cx: &App) -> ItemColors {
@@ -631,16 +630,45 @@ fn get_item_color(is_sticky: bool, cx: &App) -> ItemColors {
         } else {
             colors.panel_background
         },
-        hover: if is_sticky {
-            colors.panel_overlay_hover
-        } else {
-            colors.element_hover
-        },
-        marked: colors.element_selected,
-        focused: colors.panel_focused_border,
         drag_over: colors.drop_target_background,
     }
 }
+
+/// Converts an exact pixel size into rems at the window's current rem size,
+/// for components that only accept rems.
+fn rems_for_pixels(size: Pixels, window: &Window) -> Rems {
+    rems(size / window.rem_size())
+}
+
+/// Indent guides are a hairline at rest, and a brighter line for the level that
+/// contains the selected entry.
+fn indent_guide_colors(cx: &App) -> IndentGuideColors {
+    IndentGuideColors {
+        default: Chrome::divider(cx),
+        hover: cx.theme().colors().panel_indent_guide_hover,
+        active: cx.theme().colors().text.opacity(0.19),
+    }
+}
+
+/// x of the indent guide for nesting level 0, lined up under the chevron of
+/// the folder that owns it.
+const INDENT_GUIDE_LEFT_OFFSET: Pixels = px(20.);
+/// x of a top-level folder's chevron.
+const FOLDER_CHEVRON_LEFT_OFFSET: Pixels = px(15.);
+const FOLDER_CHEVRON_LABEL_GAP: Pixels = px(3.);
+/// x of a top-level file's icon. It sits 3 px left of the chevron column and
+/// further from its name, so file and folder names at one depth line up.
+const FILE_ICON_LEFT_OFFSET: Pixels = px(12.);
+const FILE_ICON_LABEL_GAP: Pixels = px(6.);
+/// x of the chevron in a section header.
+const SECTION_HEADER_CHEVRON_LEFT_OFFSET: Pixels = px(2.);
+/// Space between the section header's chevron and its title.
+const SECTION_HEADER_CHEVRON_LABEL_GAP: Pixels = px(2.);
+const ENTRY_RIGHT_PADDING: Pixels = px(12.);
+const GIT_FOLDER_DOT_SIZE: Pixels = px(6.);
+const GIT_FOLDER_DOT_OPACITY: f32 = 0.4;
+/// Extra height of a row with `entry_spacing` set to `comfortable`.
+const COMFORTABLE_ROW_EXTRA_HEIGHT: Pixels = px(4.);
 
 enum DeleteEntryOutcome {
     /// Entry was successfully trashed, returning the `Change` that can be
@@ -861,6 +889,7 @@ impl ProjectPanel {
                 diagnostic_summary_update: Task::ready(()),
                 scroll_handle,
                 mouse_down: false,
+                hidden_root_collapsed: false,
                 hover_expand_task: None,
                 previous_drag_position: None,
                 sticky_items_count: 0,
@@ -4276,6 +4305,12 @@ impl ProjectPanel {
             .map(|worktree| worktree.read(cx).snapshot())
             .collect();
         let hide_root = settings.hide_root && visible_worktrees.len() == 1;
+        // An entry being created or renamed must stay visible, so editing
+        // reopens a tree folded away by the section header.
+        if self.state.edit_state.is_some() {
+            self.hidden_root_collapsed = false;
+        }
+        let hidden_root_collapsed = hide_root && self.hidden_root_collapsed;
         let hide_hidden = settings.hide_hidden;
 
         let visible_entries_task = cx.spawn_in(window, async move |this, cx| {
@@ -4312,6 +4347,9 @@ impl ProjectPanel {
                                         new_entry_kind,
                                     ));
                                     new_entry_parent_id = None;
+                                }
+                                if hidden_root_collapsed {
+                                    break;
                                 }
                                 entry_iter.advance();
                                 continue;
@@ -5651,6 +5689,7 @@ impl ProjectPanel {
         const GROUP_NAME: &str = "project_entry";
 
         let kind = details.kind;
+        let is_expanded = details.is_expanded;
         let is_sticky = details.sticky.is_some();
         let sticky_index = details.sticky.as_ref().map(|this| this.sticky_index);
         let settings = ProjectPanelSettings::get_global(cx);
@@ -5688,16 +5727,46 @@ impl ProjectPanel {
         let depth = details.depth;
         let worktree_id = details.worktree_id;
 
-        let bg_color = if is_marked {
-            item_colors.marked
+        let is_worktree_root = details.path.is_empty();
+        let roots_are_visible = !(settings.hide_root && self.state.visible_entries.len() == 1);
+        // Visible roots are drawn as section headers, so their children start at
+        // the left edge like the children of a hidden root.
+        let visual_depth = if roots_are_visible {
+            depth.saturating_sub(1)
+        } else {
+            depth
+        };
+        let render_as_section_header = is_worktree_root && !show_editor;
+
+        let row_height = match settings.entry_spacing {
+            ProjectPanelEntrySpacing::Standard => Chrome::ROW_HEIGHT,
+            ProjectPanelEntrySpacing::Comfortable => {
+                Chrome::ROW_HEIGHT + COMFORTABLE_ROW_EXTRA_HEIGHT
+            }
+        };
+        let icon_size = IconSize::Custom(rems_for_pixels(Chrome::ICON_SIZE, window));
+        let label_size = LabelSize::Custom(rems_for_pixels(Chrome::TEXT_SIZE, window));
+        let badge_label_size =
+            LabelSize::Custom(rems_for_pixels(Chrome::SECTION_HEADER_TEXT_SIZE, window));
+
+        let panel_is_focused = !self.mouse_down && self.focus_handle.contains_focused(window, cx);
+        let is_selected_row = is_active || is_marked;
+        // Fills are translucent and get composited onto the row's opaque base so
+        // sticky rows keep hiding the rows scrolled beneath them.
+        let bg_color = if is_selected_row {
+            let selected_fill = if panel_is_focused {
+                Chrome::selected_background(cx)
+            } else {
+                Chrome::hover_background(cx)
+            };
+            item_colors.default.blend(selected_fill)
         } else {
             item_colors.default
         };
-
-        let bg_hover_color = if is_marked {
-            item_colors.marked
+        let bg_hover_color = if is_selected_row {
+            bg_color
         } else {
-            item_colors.hover
+            item_colors.default.blend(Chrome::hover_background(cx))
         };
 
         let validation_color_and_message = if show_editor {
@@ -5714,26 +5783,6 @@ impl ProjectPanel {
         } else {
             None
         };
-
-        let border_color =
-            if !self.mouse_down && is_active && self.focus_handle.contains_focused(window, cx) {
-                match validation_color_and_message {
-                    Some((color, _)) => color,
-                    None => item_colors.focused,
-                }
-            } else {
-                bg_color
-            };
-
-        let border_hover_color =
-            if !self.mouse_down && is_active && self.focus_handle.contains_focused(window, cx) {
-                match validation_color_and_message {
-                    Some((color, _)) => color,
-                    None => item_colors.focused,
-                }
-            } else {
-                bg_hover_color
-            };
 
         let folded_directory_drag_target = self.folded_directory_drag_target;
         let is_highlighted = {
@@ -5774,24 +5823,18 @@ impl ProjectPanel {
         };
 
         div()
-            .id(id.clone())
+            .id(id)
             .relative()
             .group(GROUP_NAME)
             .cursor_pointer()
             .rounded_none()
             .bg(bg_color)
-            .border_1()
-            .border_r_2()
-            .border_color(border_color)
-            .hover(|style| style.bg(bg_hover_color).border_color(border_hover_color))
+            .hover(|style| style.bg(bg_hover_color))
             .when(is_sticky, |this| this.block_mouse_except_scroll())
             .when(!is_sticky, |this| {
                 this.when(
                     is_highlighted && folded_directory_drag_target.is_none(),
-                    |this| {
-                        this.border_color(transparent_white())
-                            .bg(item_colors.drag_over)
-                    },
+                    |this| this.bg(item_colors.drag_over),
                 )
                 .when(settings.drag_and_drop, |this| {
                     let path_for_external_paths = path.clone();
@@ -6123,168 +6166,231 @@ impl ProjectPanel {
                     cx.stop_propagation();
                 }),
             )
-            .child(
-                ListItem::new(id)
-                    .indent_level(depth)
-                    .indent_step_size(px(settings.indent_size))
-                    .spacing(match settings.entry_spacing {
-                        ProjectPanelEntrySpacing::Comfortable => ListItemSpacing::Dense,
-                        ProjectPanelEntrySpacing::Standard => ListItemSpacing::ExtraDense,
-                    })
-                    .selectable(false)
-                    .when(
-                        canonical_path.is_some()
-                            || diagnostic_count.is_some()
-                            || git_indicator.is_some(),
-                        |this| {
-                            let symlink_element = canonical_path.map(|path| {
-                                div()
-                                    .id("symlink_icon")
-                                    .tooltip(move |_window, cx| {
-                                        Tooltip::with_meta(
-                                            path.to_string_lossy().into_owned(),
-                                            None,
-                                            "Symbolic Link",
-                                            cx,
-                                        )
-                                    })
-                                    .child(
-                                        Icon::new(IconName::ArrowUpRight)
-                                            .size(IconSize::Indicator)
-                                            .color(filename_text_color),
-                                    )
-                            });
-                            this.end_slot::<AnyElement>(
-                                h_flex()
-                                    .gap_1()
-                                    .flex_none()
-                                    .pr_3()
-                                    .when_some(diagnostic_count, |this, count| {
-                                        this.when(count.error_count > 0, |this| {
-                                            this.child(
-                                                Label::new(count.capped_error_count())
-                                                    .size(LabelSize::Small)
-                                                    .color(Color::Error),
-                                            )
-                                        })
-                                        .when(
-                                            count.warning_count > 0,
-                                            |this| {
-                                                this.child(
-                                                    Label::new(count.capped_warning_count())
-                                                        .size(LabelSize::Small)
-                                                        .color(Color::Warning),
-                                                )
-                                            },
-                                        )
-                                    })
-                                    .when_some(git_indicator, |this, (label, color)| {
-                                        let git_indicator = if kind.is_dir() {
-                                            Indicator::dot()
-                                                .color(Color::Custom(color.color(cx).opacity(0.5)))
-                                                .into_any_element()
-                                        } else {
-                                            Label::new(label)
-                                                .size(LabelSize::Small)
-                                                .color(color)
-                                                .into_any_element()
-                                        };
-
-                                        this.child(git_indicator)
-                                    })
-                                    .when_some(symlink_element, |this, el| this.child(el))
-                                    .into_any_element(),
+            .child({
+                let symlink_element = canonical_path.map(|path| {
+                    div()
+                        .id("symlink_icon")
+                        .tooltip(move |_window, cx| {
+                            Tooltip::with_meta(
+                                path.to_string_lossy().into_owned(),
+                                None,
+                                "Symbolic Link",
+                                cx,
                             )
-                        },
-                    )
-                    .child(if let Some(icon) = &icon {
-                        if let Some((_, decoration_color)) =
-                            entry_diagnostic_aware_icon_decoration_and_color(diagnostic_severity)
-                        {
-                            let is_warning = diagnostic_severity
-                                .map(|severity| matches!(severity, DiagnosticSeverity::WARNING))
-                                .unwrap_or(false);
-                            div().child(
-                                DecoratedIcon::new(
-                                    Icon::from_path(icon.clone()).color(Color::Muted),
-                                    Some(
-                                        IconDecoration::new(
-                                            if kind.is_file() {
-                                                if is_warning {
-                                                    IconDecorationKind::Triangle
-                                                } else {
-                                                    IconDecorationKind::X
-                                                }
-                                            } else {
-                                                IconDecorationKind::Dot
-                                            },
-                                            bg_color,
-                                            cx,
-                                        )
-                                        .group_name(Some(GROUP_NAME.into()))
-                                        .knockout_hover_color(bg_hover_color)
-                                        .color(decoration_color.color(cx))
-                                        .position(Point {
-                                            x: px(-2.),
-                                            y: px(-2.),
-                                        }),
-                                    ),
+                        })
+                        .child(
+                            Icon::new(IconName::ArrowUpRight)
+                                .size(IconSize::Indicator)
+                                .color(filename_text_color),
+                        )
+                });
+                let end_slot = (diagnostic_count.is_some()
+                    || git_indicator.is_some()
+                    || symlink_element.is_some())
+                .then(|| {
+                    h_flex()
+                        .flex_shrink_1()
+                        .overflow_hidden()
+                        .justify_end()
+                        .gap_1()
+                        .pl_1()
+                        .when_some(diagnostic_count, |this, count| {
+                            this.when(count.error_count > 0, |this| {
+                                this.child(
+                                    Label::new(count.capped_error_count())
+                                        .size(badge_label_size)
+                                        .color(Color::Error),
                                 )
-                                .into_any_element(),
-                            )
-                        } else {
-                            h_flex().child(Icon::from_path(icon.to_string()).color(Color::Muted))
-                        }
-                    } else if let Some((icon_name, color)) =
-                        entry_diagnostic_aware_icon_name_and_color(diagnostic_severity)
-                    {
-                        h_flex()
-                            .size(IconSize::default().rems())
-                            .child(Icon::new(icon_name).color(color).size(IconSize::Small))
-                    } else {
-                        h_flex()
-                            .size(IconSize::default().rems())
-                            .invisible()
-                            .flex_none()
-                    })
-                    .child(if show_editor {
-                        h_flex().h_6().w_full().child(self.filename_editor.clone())
-                    } else {
-                        h_flex()
-                            .h_6()
-                            .map(|this| match self.state.ancestors.get(&entry_id) {
-                                Some(folded_ancestors) => {
-                                    this.children(self.render_folder_elements(
-                                        folded_ancestors,
-                                        entry_id,
-                                        file_name,
-                                        path_style,
-                                        is_sticky,
-                                        kind.is_file(),
-                                        is_active || is_marked,
-                                        settings.drag_and_drop,
-                                        settings.bold_folder_labels,
-                                        item_colors.drag_over,
-                                        folded_directory_drag_target,
-                                        filename_text_color,
-                                        cx,
-                                    ))
-                                }
-
-                                None => this.child(
-                                    Label::new(file_name)
-                                        .single_line()
-                                        .color(filename_text_color)
-                                        .when(
-                                            settings.bold_folder_labels && kind.is_dir(),
-                                            |this| this.weight(FontWeight::SEMIBOLD),
-                                        )
-                                        .into_any_element(),
-                                ),
                             })
-                    })
-                    .on_secondary_mouse_down(cx.listener(
-                        move |this, event: &MouseDownEvent, window, cx| {
+                            .when(count.warning_count > 0, |this| {
+                                this.child(
+                                    Label::new(count.capped_warning_count())
+                                        .size(badge_label_size)
+                                        .color(Color::Warning),
+                                )
+                            })
+                        })
+                        .when_some(git_indicator, |this, (label, color)| {
+                            let git_indicator = if kind.is_dir() {
+                                div()
+                                    .flex_none()
+                                    .size(GIT_FOLDER_DOT_SIZE)
+                                    .rounded_full()
+                                    .bg(color.color(cx).opacity(GIT_FOLDER_DOT_OPACITY))
+                                    .into_any_element()
+                            } else {
+                                Label::new(label)
+                                    .size(badge_label_size)
+                                    .color(color)
+                                    .into_any_element()
+                            };
+
+                            this.child(git_indicator)
+                        })
+                        .when_some(symlink_element, |this, element| this.child(element))
+                });
+
+                let icon_color = icon
+                    .as_ref()
+                    .and_then(|icon| theme::file_icon_color(icon, cx.theme().appearance()))
+                    .map(Color::Custom)
+                    .unwrap_or(Color::Custom(Chrome::sidebar_foreground(cx)));
+                let leading_icon = if render_as_section_header {
+                    Some(
+                        Icon::new(if is_expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size(icon_size)
+                        .color(Color::Custom(Chrome::section_header_foreground(cx)))
+                        .into_any_element(),
+                    )
+                } else if let Some(icon) = &icon {
+                    if let Some((_, decoration_color)) =
+                        entry_diagnostic_aware_icon_decoration_and_color(diagnostic_severity)
+                    {
+                        let is_warning = diagnostic_severity
+                            .map(|severity| matches!(severity, DiagnosticSeverity::WARNING))
+                            .unwrap_or(false);
+                        Some(
+                            DecoratedIcon::new(
+                                Icon::from_path(icon.clone())
+                                    .size(icon_size)
+                                    .color(icon_color),
+                                Some(
+                                    IconDecoration::new(
+                                        if kind.is_file() {
+                                            if is_warning {
+                                                IconDecorationKind::Triangle
+                                            } else {
+                                                IconDecorationKind::X
+                                            }
+                                        } else {
+                                            IconDecorationKind::Dot
+                                        },
+                                        bg_color,
+                                        cx,
+                                    )
+                                    .group_name(Some(GROUP_NAME.into()))
+                                    .knockout_hover_color(bg_hover_color)
+                                    .color(decoration_color.color(cx))
+                                    .position(Point {
+                                        x: px(-2.),
+                                        y: px(-2.),
+                                    }),
+                                ),
+                            )
+                            .into_any_element(),
+                        )
+                    } else {
+                        Some(
+                            Icon::from_path(icon.to_string())
+                                .size(icon_size)
+                                .color(icon_color)
+                                .into_any_element(),
+                        )
+                    }
+                } else if let Some((icon_name, color)) =
+                    entry_diagnostic_aware_icon_name_and_color(diagnostic_severity)
+                {
+                    Some(
+                        Icon::new(icon_name)
+                            .color(color)
+                            .size(IconSize::Small)
+                            .into_any_element(),
+                    )
+                } else {
+                    None
+                };
+
+                let label_element = if show_editor {
+                    h_flex()
+                        .w_full()
+                        .child(self.filename_editor.clone())
+                        .into_any_element()
+                } else if render_as_section_header {
+                    Label::new(file_name.to_uppercase())
+                        .single_line()
+                        .size(badge_label_size)
+                        .weight(FontWeight::BOLD)
+                        .color(Color::Custom(Chrome::section_header_foreground(cx)))
+                        .into_any_element()
+                } else {
+                    h_flex()
+                        .map(|this| match self.state.ancestors.get(&entry_id) {
+                            Some(folded_ancestors) => this.children(self.render_folder_elements(
+                                folded_ancestors,
+                                entry_id,
+                                file_name,
+                                path_style,
+                                is_sticky,
+                                kind.is_file(),
+                                is_active || is_marked,
+                                settings.drag_and_drop,
+                                settings.bold_folder_labels,
+                                item_colors.drag_over,
+                                folded_directory_drag_target,
+                                filename_text_color,
+                                label_size,
+                                cx,
+                            )),
+
+                            None => this.child(
+                                Label::new(file_name)
+                                    .single_line()
+                                    .size(label_size)
+                                    .color(filename_text_color)
+                                    .when(settings.bold_folder_labels && kind.is_dir(), |this| {
+                                        this.weight(FontWeight::SEMIBOLD)
+                                    })
+                                    .into_any_element(),
+                            ),
+                        })
+                        .into_any_element()
+                };
+
+                let (row_left_padding, icon_label_gap) = if render_as_section_header {
+                    (
+                        SECTION_HEADER_CHEVRON_LEFT_OFFSET,
+                        SECTION_HEADER_CHEVRON_LABEL_GAP,
+                    )
+                } else {
+                    let (icon_left_offset, icon_label_gap) = if kind.is_dir() {
+                        (FOLDER_CHEVRON_LEFT_OFFSET, FOLDER_CHEVRON_LABEL_GAP)
+                    } else {
+                        (FILE_ICON_LEFT_OFFSET, FILE_ICON_LABEL_GAP)
+                    };
+                    (
+                        icon_left_offset + visual_depth as f32 * px(settings.indent_size),
+                        icon_label_gap,
+                    )
+                };
+
+                h_flex()
+                    .w_full()
+                    .h(row_height)
+                    .pl(row_left_padding)
+                    .pr(ENTRY_RIGHT_PADDING)
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .size(Chrome::ICON_SIZE)
+                            .justify_center()
+                            .children(leading_icon),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_grow_1()
+                            .flex_shrink_0()
+                            .flex_basis(relative(0.25))
+                            .ml(icon_label_gap)
+                            .child(label_element),
+                    )
+                    .children(end_slot)
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                             // Stop propagation to prevent the catch-all context menu for the project
                             // panel from being deployed.
                             cx.stop_propagation();
@@ -6296,29 +6402,30 @@ impl ProjectPanel {
                                 this.marked_entries.clear();
                             }
                             this.deploy_context_menu(event.position, entry_id, window, cx);
-                        },
-                    ))
-                    .overflow_x(),
-            )
+                        }),
+                    )
+            })
             .when_some(validation_color_and_message, |this, (color, message)| {
-                this.relative().child(deferred(
-                    div()
-                        .occlude()
-                        .absolute()
-                        .top_full()
-                        .left(px(-1.)) // Used px over rem so that it doesn't change with font size
-                        .right(px(-0.5))
-                        .py_1()
-                        .px_2()
-                        .border_1()
-                        .border_color(color)
-                        .bg(cx.theme().colors().background)
-                        .child(
-                            Label::new(message)
-                                .color(Color::from(color))
-                                .size(LabelSize::Small),
-                        ),
-                ))
+                this.relative()
+                    .child(div().absolute().inset_0().border_1().border_color(color))
+                    .child(deferred(
+                        div()
+                            .occlude()
+                            .absolute()
+                            .top_full()
+                            .left(px(-1.)) // Used px over rem so that it doesn't change with font size
+                            .right(px(-0.5))
+                            .py_1()
+                            .px_2()
+                            .border_1()
+                            .border_color(color)
+                            .bg(cx.theme().colors().background)
+                            .child(
+                                Label::new(message)
+                                    .color(Color::from(color))
+                                    .size(LabelSize::Small),
+                            ),
+                    ))
             })
     }
 
@@ -6336,6 +6443,7 @@ impl ProjectPanel {
         drag_over_color: Hsla,
         folded_directory_drag_target: Option<FoldedDirectoryDragTarget>,
         filename_text_color: Color,
+        label_size: LabelSize,
         cx: &Context<Self>,
     ) -> impl Iterator<Item = AnyElement> {
         let components = Path::new(&file_name)
@@ -6440,6 +6548,7 @@ impl ProjectPanel {
                         .child(
                             Label::new(component)
                                 .single_line()
+                                .size(label_size)
                                 .color(filename_text_color)
                                 .when(bold_folder_labels && !is_file, |this| {
                                     this.weight(FontWeight::SEMIBOLD)
@@ -6462,6 +6571,7 @@ impl ProjectPanel {
                 is_file,
                 drag_and_drop_enabled,
                 filename_text_color,
+                label_size,
                 &delimiter,
                 folded_ancestors,
                 cx,
@@ -6479,6 +6589,7 @@ impl ProjectPanel {
         is_file: bool,
         drag_and_drop_enabled: bool,
         filename_text_color: Color,
+        label_size: LabelSize,
         delimiter: &SharedString,
         folded_ancestors: &FoldedAncestors,
         cx: &Context<Self>,
@@ -6526,6 +6637,7 @@ impl ProjectPanel {
             .child(
                 Label::new(delimiter.clone())
                     .single_line()
+                    .size(label_size)
                     .color(filename_text_color),
             )
     }
@@ -6607,8 +6719,14 @@ impl ProjectPanel {
             .get(&(worktree_id, entry.path.clone()))
             .copied();
 
-        let filename_text_color =
-            entry_git_aware_label_color(git_status, entry.is_ignored, is_marked);
+        let filename_text_color = match entry_git_aware_label_color(
+            git_status,
+            entry.is_ignored,
+            is_marked || is_selected,
+        ) {
+            Color::Muted => Color::Custom(Chrome::sidebar_foreground(cx)),
+            color => color,
+        };
 
         let is_cut = self
             .clipboard
@@ -6780,6 +6898,60 @@ impl ProjectPanel {
         None
     }
 
+    /// The section header that names the project when `hide_root` keeps the
+    /// root entry out of the list. Clicking it folds the whole tree away.
+    fn render_hidden_root_header(
+        &self,
+        root_name: SharedString,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let color = Color::Custom(Chrome::section_header_foreground(cx));
+        h_flex()
+            .id("project-panel-root-header")
+            .flex_none()
+            .w_full()
+            .h(Chrome::SECTION_HEADER_HEIGHT)
+            .pl(SECTION_HEADER_CHEVRON_LEFT_OFFSET)
+            .bg(cx.theme().colors().panel_background)
+            .cursor_pointer()
+            .child(
+                Icon::new(if self.hidden_root_collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .size(IconSize::Custom(rems_for_pixels(Chrome::ICON_SIZE, window)))
+                .color(color),
+            )
+            .child(
+                div().ml(SECTION_HEADER_CHEVRON_LABEL_GAP).child(
+                    Label::new(root_name)
+                        .single_line()
+                        .size(LabelSize::Custom(rems_for_pixels(
+                            Chrome::SECTION_HEADER_TEXT_SIZE,
+                            window,
+                        )))
+                        .weight(FontWeight::BOLD)
+                        .color(color),
+                ),
+            )
+            .on_click(cx.listener(|this, _: &gpui::ClickEvent, window, cx| {
+                this.hidden_root_collapsed = !this.hidden_root_collapsed;
+                this.update_visible_entries(None, false, false, window, cx);
+                window.focus(&this.focus_handle, cx);
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    if let Some(entry_id) = this.state.last_worktree_root_id {
+                        this.deploy_context_menu(event.position, entry_id, window, cx);
+                    }
+                }),
+            )
+    }
+
     fn render_sticky_entries(
         &self,
         child: StickyProjectPanelCandidate,
@@ -6939,6 +7111,11 @@ impl Render for ProjectPanel {
                 false
             }
         };
+        let roots_are_visible =
+            !(panel_settings.hide_root && self.state.visible_entries.len() == 1);
+        // Visible roots are drawn as section headers without a guide of their own,
+        // so every guide moves one level to the left.
+        let indent_guide_level_shift = usize::from(roots_are_visible);
 
         // Trashing, undo, and redo rely on the `TrashProjectEntry` and
         // `RestoreProjectEntry` messages, which older collab hosts can't
@@ -7027,7 +7204,16 @@ impl Render for ProjectPanel {
                     }
                 }));
             }
-            h_flex()
+            let hidden_root_header = if roots_are_visible {
+                None
+            } else {
+                project.visible_worktrees(cx).next().map(|worktree| {
+                    let root_name =
+                        SharedString::from(worktree.read(cx).root_name_str().to_uppercase());
+                    self.render_hidden_root_header(root_name, window, cx)
+                })
+            };
+            let panel_body = h_flex()
                 .id("project-panel")
                 .group("project-panel")
                 .when(panel_settings.drag_and_drop, |this| {
@@ -7038,7 +7224,9 @@ impl Render for ProjectPanel {
                             this.clear_drag_state(cx);
                         }))
                 })
-                .size_full()
+                .w_full()
+                .flex_1()
+                .min_h_0()
                 .relative()
                 .on_modifiers_changed(cx.listener(
                     |this, event: &ModifiersChangedEvent, window, cx| {
@@ -7141,67 +7329,61 @@ impl Render for ProjectPanel {
                             })
                             .when(show_indent_guides, |list| {
                                 list.with_decoration(
-                                    ui::indent_guides(
-                                        px(indent_size),
-                                        IndentGuideColors::panel(cx),
-                                    )
-                                    .with_compute_indents_fn(
-                                        cx.entity(),
-                                        |this, range, window, cx| {
-                                            let mut items =
-                                                SmallVec::with_capacity(range.end - range.start);
-                                            this.iter_visible_entries(
-                                                range,
-                                                window,
-                                                cx,
-                                                &mut |entry, _, entries, _, _| {
-                                                    let (depth, _) =
-                                                        Self::calculate_depth_and_difference(
-                                                            entry, entries,
-                                                        );
-                                                    items.push(depth);
-                                                },
-                                            );
-                                            items
-                                        },
-                                    )
-                                    .on_click(cx.listener(
-                                        |this,
-                                         active_indent_guide: &IndentGuideLayout,
-                                         window,
-                                         cx| {
-                                            if window.modifiers().secondary() {
-                                                let ix = active_indent_guide.offset.y;
-                                                let Some((target_entry, worktree)) = maybe!({
-                                                    let (worktree_id, entry) =
-                                                        this.entry_at_index(ix)?;
-                                                    let worktree = this
-                                                        .project
-                                                        .read(cx)
-                                                        .worktree_for_id(worktree_id, cx)?;
-                                                    let target_entry = worktree
-                                                        .read(cx)
-                                                        .entry_for_path(&entry.path.parent()?)?;
-                                                    Some((target_entry, worktree))
-                                                }) else {
-                                                    return;
-                                                };
-
-                                                this.collapse_entry(
-                                                    target_entry.clone(),
-                                                    worktree,
+                                    ui::indent_guides(px(indent_size), indent_guide_colors(cx))
+                                        .with_compute_indents_fn(
+                                            cx.entity(),
+                                            |this, range, window, cx| {
+                                                let mut items = SmallVec::with_capacity(
+                                                    range.end - range.start,
+                                                );
+                                                this.iter_visible_entries(
+                                                    range,
                                                     window,
                                                     cx,
+                                                    &mut |entry, _, entries, _, _| {
+                                                        let (depth, _) =
+                                                            Self::calculate_depth_and_difference(
+                                                                entry, entries,
+                                                            );
+                                                        items.push(depth);
+                                                    },
                                                 );
-                                            }
-                                        },
-                                    ))
-                                    .with_render_fn(
-                                        cx.entity(),
-                                        move |this, params, _, cx| {
-                                            const LEFT_OFFSET: Pixels =
-                                                ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET;
-                                            const PADDING_Y: Pixels = px(4.);
+                                                items
+                                            },
+                                        )
+                                        .on_click(cx.listener(
+                                            |this,
+                                             active_indent_guide: &IndentGuideLayout,
+                                             window,
+                                             cx| {
+                                                if window.modifiers().secondary() {
+                                                    let ix = active_indent_guide.offset.y;
+                                                    let Some((target_entry, worktree)) = maybe!({
+                                                        let (worktree_id, entry) =
+                                                            this.entry_at_index(ix)?;
+                                                        let worktree = this
+                                                            .project
+                                                            .read(cx)
+                                                            .worktree_for_id(worktree_id, cx)?;
+                                                        let target_entry =
+                                                            worktree.read(cx).entry_for_path(
+                                                                &entry.path.parent()?,
+                                                            )?;
+                                                        Some((target_entry, worktree))
+                                                    }) else {
+                                                        return;
+                                                    };
+
+                                                    this.collapse_entry(
+                                                        target_entry.clone(),
+                                                        worktree,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        ))
+                                        .with_render_fn(cx.entity(), move |this, params, _, cx| {
                                             const HITBOX_OVERDRAW: Pixels = px(3.);
 
                                             let active_indent_guide_index = this
@@ -7217,25 +7399,20 @@ impl Render for ProjectPanel {
                                                 .indent_guides
                                                 .into_iter()
                                                 .enumerate()
-                                                .map(|(idx, layout)| {
-                                                    let offset = if layout.continues_offscreen {
-                                                        px(0.)
-                                                    } else {
-                                                        PADDING_Y
-                                                    };
+                                                .filter_map(|(idx, layout)| {
+                                                    let level = layout
+                                                        .offset
+                                                        .x
+                                                        .checked_sub(indent_guide_level_shift)?;
                                                     let bounds = Bounds::new(
                                                         point(
-                                                            layout.offset.x * indent_size
-                                                                + LEFT_OFFSET,
-                                                            layout.offset.y * item_height + offset,
+                                                            level * indent_size
+                                                                + INDENT_GUIDE_LEFT_OFFSET,
+                                                            layout.offset.y * item_height,
                                                         ),
-                                                        size(
-                                                            px(1.),
-                                                            layout.length * item_height
-                                                                - offset * 2.,
-                                                        ),
+                                                        size(px(1.), layout.length * item_height),
                                                     );
-                                                    ui::RenderedIndentGuide {
+                                                    Some(ui::RenderedIndentGuide {
                                                         bounds,
                                                         layout,
                                                         is_active: Some(idx)
@@ -7251,11 +7428,10 @@ impl Render for ProjectPanel {
                                                                 bounds.size.height,
                                                             ),
                                                         )),
-                                                    }
+                                                    })
                                                 })
                                                 .collect()
-                                        },
-                                    ),
+                                        }),
                                 )
                             })
                             .when(show_sticky_entries, |list| {
@@ -7289,27 +7465,22 @@ impl Render for ProjectPanel {
                                 );
                                 list.with_decoration(if show_indent_guides {
                                     sticky_items.with_decoration(
-                                        ui::indent_guides(
-                                            px(indent_size),
-                                            IndentGuideColors::panel(cx),
-                                        )
-                                        .with_render_fn(
-                                            cx.entity(),
-                                            move |_, params, _, _| {
-                                                const LEFT_OFFSET: Pixels =
-                                                    ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET;
-
+                                        ui::indent_guides(px(indent_size), indent_guide_colors(cx))
+                                            .with_render_fn(cx.entity(), move |_, params, _, _| {
                                                 let indent_size = params.indent_size;
                                                 let item_height = params.item_height;
 
                                                 params
                                                     .indent_guides
                                                     .into_iter()
-                                                    .map(|layout| {
+                                                    .filter_map(|layout| {
+                                                        let level = layout.offset.x.checked_sub(
+                                                            indent_guide_level_shift,
+                                                        )?;
                                                         let bounds = Bounds::new(
                                                             point(
-                                                                layout.offset.x * indent_size
-                                                                    + LEFT_OFFSET,
+                                                                level * indent_size
+                                                                    + INDENT_GUIDE_LEFT_OFFSET,
                                                                 layout.offset.y * item_height,
                                                             ),
                                                             size(
@@ -7317,16 +7488,15 @@ impl Render for ProjectPanel {
                                                                 layout.length * item_height,
                                                             ),
                                                         );
-                                                        ui::RenderedIndentGuide {
+                                                        Some(ui::RenderedIndentGuide {
                                                             bounds,
                                                             layout,
                                                             is_active: false,
                                                             hitbox: None,
-                                                        }
+                                                        })
                                                     })
                                                     .collect()
-                                            },
-                                        ),
+                                            }),
                                     )
                                 } else {
                                     sticky_items
@@ -7529,7 +7699,13 @@ impl Render for ProjectPanel {
                             .child(menu.clone()),
                     )
                     .with_priority(3)
-                }))
+                }));
+
+            v_flex()
+                .id("project-panel-container")
+                .size_full()
+                .children(hidden_root_header)
+                .child(panel_body)
         } else {
             let focus_handle = self.focus_handle(cx);
             let workspace = self.workspace.clone();
@@ -7773,26 +7949,23 @@ pub fn par_sort_worktree_entries(
     entries.par_sort_by(|lhs, rhs| cmp_worktree_entries(lhs, rhs, &mode, &order));
 }
 
+/// The badge follows the same severity order as `entry_git_aware_label_color`,
+/// so a badge always has the color of the name beside it.
 fn git_status_indicator(git_status: GitSummary) -> Option<(&'static str, Color)> {
+    let tracked = git_status.index + git_status.worktree;
     if git_status.conflict > 0 {
-        return Some(("!", Color::Conflict));
+        return Some(("C", Color::Conflict));
+    }
+    if tracked.deleted > 0 {
+        return Some(("D", Color::Deleted));
+    }
+    if tracked.modified > 0 {
+        return Some(("M", Color::Modified));
     }
     if git_status.untracked > 0 {
         return Some(("U", Color::Created));
     }
-    if git_status.worktree.deleted > 0 {
-        return Some(("D", Color::Deleted));
-    }
-    if git_status.worktree.modified > 0 {
-        return Some(("M", Color::Modified));
-    }
-    if git_status.index.deleted > 0 {
-        return Some(("D", Color::Deleted));
-    }
-    if git_status.index.modified > 0 {
-        return Some(("M", Color::Modified));
-    }
-    if git_status.index.added > 0 {
+    if tracked.added > 0 {
         return Some(("A", Color::Created));
     }
     None
