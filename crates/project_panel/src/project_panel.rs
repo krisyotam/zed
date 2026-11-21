@@ -7,10 +7,7 @@ use client::{ErrorCode, ErrorExt};
 use collections::{BTreeSet, HashMap, hash_map};
 use editor::{
     Editor, EditorEvent, MultiBufferOffset,
-    items::{
-        entry_diagnostic_aware_icon_decoration_and_color,
-        entry_diagnostic_aware_icon_name_and_color, entry_git_aware_label_color,
-    },
+    items::{entry_diagnostic_aware_icon_name_and_color, entry_git_aware_label_color},
 };
 use feature_flags::{FeatureFlagAppExt, ProjectPanelUndoRedoFeatureFlag};
 use file_icons::FileIcons;
@@ -61,9 +58,8 @@ use std::{
 };
 use theme_settings::ThemeSettings;
 use ui::{
-    Chrome, ContextMenu, DecoratedIcon, IconDecoration, IconDecorationKind, IndentGuideColors,
-    IndentGuideLayout, KeyBinding, ProjectEmptyState, ScrollAxes, ScrollableHandle, Scrollbars,
-    StickyCandidate, Tooltip, WithScrollbar, prelude::*,
+    Chrome, ContextMenu, IndentGuideColors, IndentGuideLayout, KeyBinding, ProjectEmptyState,
+    ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip, WithScrollbar, prelude::*,
 };
 use util::{
     ResultExt, TakeUntilExt, TryFutureExt,
@@ -664,8 +660,11 @@ const FILE_ICON_LABEL_GAP: Pixels = px(6.);
 const SECTION_HEADER_CHEVRON_LEFT_OFFSET: Pixels = px(2.);
 /// Space between the section header's chevron and its title.
 const SECTION_HEADER_CHEVRON_LABEL_GAP: Pixels = px(2.);
-const ENTRY_RIGHT_PADDING: Pixels = px(12.);
-const GIT_FOLDER_DOT_SIZE: Pixels = px(6.);
+const ENTRY_RIGHT_PADDING: Pixels = px(16.);
+const GIT_FOLDER_DOT_SIZE: Pixels = px(8.);
+/// Width of the column holding a row's git dot or letter; with the row's right
+/// padding it puts the centre of either 20 px from the right edge.
+const GIT_STATUS_COLUMN_WIDTH: Pixels = px(8.);
 const GIT_FOLDER_DOT_OPACITY: f32 = 0.4;
 /// Extra height of a row with `entry_spacing` set to `comfortable`.
 const COMFORTABLE_ROW_EXTRA_HEIGHT: Pixels = px(4.);
@@ -6211,6 +6210,8 @@ impl ProjectPanel {
                             })
                         })
                         .when_some(git_indicator, |this, (label, color)| {
+                            // Dots and letters share one column so they centre on the
+                            // same vertical line.
                             let git_indicator = if kind.is_dir() {
                                 div()
                                     .flex_none()
@@ -6225,7 +6226,13 @@ impl ProjectPanel {
                                     .into_any_element()
                             };
 
-                            this.child(git_indicator)
+                            this.child(
+                                h_flex()
+                                    .flex_none()
+                                    .w(GIT_STATUS_COLUMN_WIDTH)
+                                    .justify_center()
+                                    .child(git_indicator),
+                            )
                         })
                         .when_some(symlink_element, |this, element| this.child(element))
                 });
@@ -6247,50 +6254,14 @@ impl ProjectPanel {
                         .into_any_element(),
                     )
                 } else if let Some(icon) = &icon {
-                    if let Some((_, decoration_color)) =
-                        entry_diagnostic_aware_icon_decoration_and_color(diagnostic_severity)
-                    {
-                        let is_warning = diagnostic_severity
-                            .map(|severity| matches!(severity, DiagnosticSeverity::WARNING))
-                            .unwrap_or(false);
-                        Some(
-                            DecoratedIcon::new(
-                                Icon::from_path(icon.clone())
-                                    .size(icon_size)
-                                    .color(icon_color),
-                                Some(
-                                    IconDecoration::new(
-                                        if kind.is_file() {
-                                            if is_warning {
-                                                IconDecorationKind::Triangle
-                                            } else {
-                                                IconDecorationKind::X
-                                            }
-                                        } else {
-                                            IconDecorationKind::Dot
-                                        },
-                                        bg_color,
-                                        cx,
-                                    )
-                                    .group_name(Some(GROUP_NAME.into()))
-                                    .knockout_hover_color(bg_hover_color)
-                                    .color(decoration_color.color(cx))
-                                    .position(Point {
-                                        x: px(-2.),
-                                        y: px(-2.),
-                                    }),
-                                ),
-                            )
+                    // Diagnostics color the name and show a count at the right, so
+                    // the icon itself carries no mark.
+                    Some(
+                        Icon::from_path(icon.to_string())
+                            .size(icon_size)
+                            .color(icon_color)
                             .into_any_element(),
-                        )
-                    } else {
-                        Some(
-                            Icon::from_path(icon.to_string())
-                                .size(icon_size)
-                                .color(icon_color)
-                                .into_any_element(),
-                        )
-                    }
+                    )
                 } else if let Some((icon_name, color)) =
                     entry_diagnostic_aware_icon_name_and_color(diagnostic_severity)
                 {
@@ -6719,13 +6690,19 @@ impl ProjectPanel {
             .get(&(worktree_id, entry.path.clone()))
             .copied();
 
-        let filename_text_color = match entry_git_aware_label_color(
-            git_status,
-            entry.is_ignored,
-            is_marked || is_selected,
-        ) {
-            Color::Muted => Color::Custom(Chrome::sidebar_foreground(cx)),
-            color => color,
+        // Problems outrank git state in the name's color, as the count beside
+        // the name is the only other sign of them.
+        let filename_text_color = match diagnostic_severity {
+            Some(DiagnosticSeverity::ERROR) => Color::Error,
+            Some(DiagnosticSeverity::WARNING) => Color::Warning,
+            _ => match entry_git_aware_label_color(
+                git_status,
+                entry.is_ignored,
+                is_marked || is_selected,
+            ) {
+                Color::Muted => Color::Custom(Chrome::sidebar_foreground(cx)),
+                color => color,
+            },
         };
 
         let is_cut = self

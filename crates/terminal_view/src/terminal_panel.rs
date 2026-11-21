@@ -32,7 +32,10 @@ use workspace::{
     MoveItemToPaneInDirection, MovePaneDown, MovePaneLeft, MovePaneRight, MovePaneUp, Pane,
     PaneGroup, SplitDirection, SplitDown, SplitLeft, SplitMode, SplitRight, SplitUp, SwapPaneDown,
     SwapPaneLeft, SwapPaneRight, SwapPaneUp, ToggleZoom, Workspace,
-    dock::{DockPosition, Panel, PanelEvent, PanelHandle},
+    dock::{
+        DockPosition, PANEL_HEADER_BUTTON_GAP, Panel, PanelEvent, PanelHandle,
+        panel_header_button_frame, panel_header_icon_button,
+    },
     item::SerializableItem,
     move_active_item, pane,
 };
@@ -85,6 +88,9 @@ pub struct TerminalPanel {
     deferred_tasks: HashMap<TaskId, Task<()>>,
     assistant_enabled: bool,
     active: bool,
+    /// Whether the panes show their tab bars. A single unzoomed terminal sits
+    /// directly under the bottom dock's header strip instead.
+    shows_pane_tab_bars: bool,
 }
 
 impl TerminalPanel {
@@ -103,6 +109,7 @@ impl TerminalPanel {
             deferred_tasks: HashMap::default(),
             assistant_enabled: false,
             active: false,
+            shows_pane_tab_bars: false,
         };
         terminal_panel.apply_tab_bar_buttons(&terminal_panel.active_pane, cx);
         terminal_panel
@@ -112,6 +119,25 @@ impl TerminalPanel {
         self.assistant_enabled = enabled;
         for pane in self.center.panes() {
             self.apply_tab_bar_buttons(pane, cx);
+        }
+        cx.notify();
+    }
+
+    /// In the bottom dock, panes show their tab bar once there are several
+    /// terminals or a split, and while zoomed, when the dock's header strip is
+    /// out of view.
+    fn update_pane_tab_bar_visibility(&mut self, cx: &mut Context<Self>) {
+        let panes = self.center.panes();
+        let shows_pane_tab_bars = panes.len() > 1
+            || panes.iter().any(|pane| {
+                let pane = pane.read(cx);
+                pane.items_len() > 1 || pane.is_zoomed()
+            });
+        if shows_pane_tab_bars != self.shows_pane_tab_bars {
+            self.shows_pane_tab_bars = shows_pane_tab_bars;
+            for pane in panes {
+                pane.update(cx, |_, cx| cx.notify());
+            }
         }
     }
 
@@ -123,6 +149,11 @@ impl TerminalPanel {
         let assistant_enabled = self.assistant_enabled;
         terminal_pane.update(cx, |pane, cx| {
             pane.set_render_tab_bar_buttons(cx, move |pane, window, cx| {
+                // In the bottom dock these buttons live in the dock's header strip
+                // (see `Panel::header_actions`), which a zoomed panel covers.
+                if terminal_docked_at_bottom(cx) && !pane.is_zoomed() {
+                    return (None, None);
+                }
                 let split_context = pane
                     .active_item()
                     .and_then(|item| item.downcast::<TerminalView>())
@@ -419,6 +450,7 @@ impl TerminalPanel {
             }
             pane::Event::Focus => {
                 self.active_pane = pane.clone();
+                cx.notify();
             }
             pane::Event::ItemPinned | pane::Event::ItemUnpinned => {
                 self.serialize(cx);
@@ -426,6 +458,7 @@ impl TerminalPanel {
 
             _ => {}
         }
+        self.update_pane_tab_bar_visibility(cx);
     }
 
     fn new_pane_with_active_terminal(
@@ -1194,6 +1227,10 @@ pub fn prepare_task_for_spawn(
     }
 }
 
+fn terminal_docked_at_bottom(cx: &App) -> bool {
+    DockPosition::from(TerminalSettings::get_global(cx).dock) == DockPosition::Bottom
+}
+
 fn is_enabled_in_workspace(workspace: &Workspace, cx: &App) -> bool {
     workspace.project().read(cx).supports_terminal(cx)
 }
@@ -1220,7 +1257,13 @@ pub fn new_terminal_pane(
         pane.set_zoomed(zoomed, cx);
         pane.set_can_navigate(false, cx);
         pane.display_nav_history_buttons(None);
-        pane.set_should_display_tab_bar(|_, _| true);
+        let tab_bar_terminal_panel = terminal_panel.downgrade();
+        pane.set_should_display_tab_bar(move |_, cx| {
+            !terminal_docked_at_bottom(cx)
+                || tab_bar_terminal_panel
+                    .read_with(cx, |terminal_panel, _| terminal_panel.shows_pane_tab_bars)
+                    .unwrap_or(true)
+        });
         pane.set_zoom_out_on_close(false);
 
         let split_closure_terminal_panel = terminal_panel.downgrade();
@@ -1267,7 +1310,11 @@ pub fn new_terminal_pane(
 
     cx.subscribe_in(&pane, window, TerminalPanel::handle_pane_event)
         .detach();
-    cx.observe(&pane, |_, _, cx| cx.notify()).detach();
+    cx.observe(&pane, |terminal_panel, _, cx| {
+        terminal_panel.update_pane_tab_bar_visibility(cx);
+        cx.notify();
+    })
+    .detach();
 
     pane
 }
@@ -1544,6 +1591,97 @@ impl Focusable for TerminalPanel {
 impl Panel for TerminalPanel {
     fn activation_focus_handle(&self, cx: &App) -> FocusHandle {
         self.active_pane.focus_handle(cx)
+    }
+
+    fn header_actions(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let pane = self.active_pane.read(cx);
+        let terminal_focus_handle = pane
+            .active_item()
+            .and_then(|item| item.downcast::<TerminalView>())
+            .map(|terminal_view| terminal_view.read(cx).focus_handle.clone());
+        let pane_focus_handle = pane.focus_handle(cx);
+        let new_item_menu_handle = pane.new_item_context_menu_handle.clone();
+        let split_menu_handle = pane.split_item_context_menu_handle.clone();
+        let assistant_enabled = self.assistant_enabled;
+
+        Some(
+            h_flex()
+                .gap(PANEL_HEADER_BUTTON_GAP)
+                .child(
+                    panel_header_button_frame(cx).child(
+                        PopoverMenu::new("terminal-panel-new-menu")
+                            .trigger_with_tooltip(
+                                panel_header_icon_button(
+                                    "terminal-panel-new",
+                                    IconName::Plus,
+                                    window,
+                                    cx,
+                                ),
+                                Tooltip::text("New…"),
+                            )
+                            .anchor(Anchor::TopRight)
+                            .with_handle(new_item_menu_handle)
+                            .menu(move |window, cx| {
+                                let focus_handle = pane_focus_handle.clone();
+                                let menu = ContextMenu::build(window, cx, |menu, _, _| {
+                                    menu.context(focus_handle.clone())
+                                        .action(
+                                            "New Terminal",
+                                            workspace::NewTerminal::default().boxed_clone(),
+                                        )
+                                        // We want the focus to go back to terminal panel once task modal is dismissed,
+                                        // hence we focus that first. Otherwise, we'd end up without a focused element, as
+                                        // context menu will be gone the moment we spawn the modal.
+                                        .action(
+                                            "Spawn Task",
+                                            zed_actions::Spawn::modal().boxed_clone(),
+                                        )
+                                });
+
+                                Some(menu)
+                            }),
+                    ),
+                )
+                .when(assistant_enabled, |this| {
+                    this.when_some(terminal_focus_handle.clone(), |this, focus_handle| {
+                        this.child(InlineAssistTabBarButton { focus_handle })
+                    })
+                })
+                .child(
+                    panel_header_button_frame(cx).child(
+                        PopoverMenu::new("terminal-panel-split-menu")
+                            .trigger_with_tooltip(
+                                panel_header_icon_button(
+                                    "terminal-panel-split",
+                                    IconName::Split,
+                                    window,
+                                    cx,
+                                ),
+                                Tooltip::text("Split Pane"),
+                            )
+                            .anchor(Anchor::TopRight)
+                            .with_handle(split_menu_handle)
+                            .menu(move |window, cx| {
+                                ContextMenu::build(window, cx, |menu, _, _| {
+                                    menu.when_some(
+                                        terminal_focus_handle.clone(),
+                                        |menu, split_context| menu.context(split_context),
+                                    )
+                                    .action("Split Right", SplitRight::default().boxed_clone())
+                                    .action("Split Left", SplitLeft::default().boxed_clone())
+                                    .action("Split Up", SplitUp::default().boxed_clone())
+                                    .action("Split Down", SplitDown::default().boxed_clone())
+                                })
+                                .into()
+                            }),
+                    ),
+                )
+                .into_any_element(),
+        )
     }
 
     fn position(&self, _window: &Window, cx: &App) -> DockPosition {

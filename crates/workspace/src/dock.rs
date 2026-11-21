@@ -9,16 +9,16 @@ use db::kvp::KeyValueStore;
 
 use gpui::{
     Action, Anchor, AnyView, App, Axis, ClickEvent, Context, Entity, EntityId, EventEmitter,
-    FocusHandle, Focusable, IntoElement, KeyContext, MouseButton, MouseDownEvent, MouseUpEvent,
-    ParentElement, Render, SharedString, Stateful, StyleRefinement, Styled, Subscription,
-    WeakEntity, Window, deferred, div, px,
+    FocusHandle, Focusable, FontWeight, IntoElement, KeyContext, MouseButton, MouseDownEvent,
+    MouseUpEvent, ParentElement, Render, SharedString, Stateful, StyleRefinement, Styled,
+    Subscription, WeakEntity, Window, deferred, div, px,
 };
 use serde::{Deserialize, Serialize};
 use settings::{Settings, SettingsStore, TerminalDockPosition};
 use std::sync::Arc;
 use ui::{
-    Chrome, ContextMenu, CountBadge, Divider, DividerColor, IconButton, Tooltip, prelude::*,
-    right_click_menu,
+    ButtonLike, Chrome, ContextMenu, CountBadge, Divider, DividerColor, IconButton, Tooltip,
+    prelude::*, right_click_menu,
 };
 use util::ResultExt as _;
 
@@ -28,6 +28,17 @@ const VIEW_SWITCHER_HEIGHT: Pixels = px(35.);
 const VIEW_SWITCHER_BUTTON_SIZE: Pixels = px(26.);
 const VIEW_SWITCHER_BUTTON_MARGIN: Pixels = px(2.);
 const VIEW_SWITCHER_BUTTON_RADIUS: Pixels = px(4.);
+
+const BOTTOM_STRIP_PADDING_X: Pixels = px(8.);
+/// Inset of the first tab inside the strip's padding.
+const BOTTOM_STRIP_TABS_PADDING_LEFT: Pixels = px(2.);
+const BOTTOM_STRIP_TAB_HEIGHT: Pixels = px(22.);
+const BOTTOM_STRIP_TAB_PADDING_X: Pixels = px(6.);
+const BOTTOM_STRIP_TAB_MARGIN: Pixels = px(2.);
+const BOTTOM_STRIP_TAB_RADIUS: Pixels = px(4.);
+const BOTTOM_STRIP_TAB_TEXT_SIZE: Pixels = px(12.);
+pub const PANEL_HEADER_BUTTON_GAP: Pixels = px(2.);
+const PANEL_HEADER_BUTTON_RADIUS: Pixels = px(5.);
 
 pub enum PanelEvent {
     ZoomIn,
@@ -106,6 +117,15 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn hide_button_setting(&self, _: &App) -> Option<HideStatusItem> {
         None
     }
+    /// Buttons the panel shows at the right of the bottom dock's header strip,
+    /// before the dock's own maximize and close buttons.
+    fn header_actions(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        None
+    }
 }
 
 pub trait PanelHandle: Send + Sync {
@@ -139,6 +159,7 @@ pub trait PanelHandle: Send + Sync {
     fn enabled(&self, cx: &App) -> bool;
     fn is_agent_panel(&self, cx: &App) -> bool;
     fn hide_button_setting(&self, cx: &App) -> Option<HideStatusItem>;
+    fn header_actions(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement>;
     fn move_to_next_position(&self, window: &mut Window, cx: &mut App) {
         let current_position = self.position(window, cx);
         let next_position = [
@@ -274,6 +295,10 @@ where
 
     fn hide_button_setting(&self, cx: &App) -> Option<HideStatusItem> {
         self.read(cx).hide_button_setting(cx)
+    }
+
+    fn header_actions(&self, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        self.update(cx, |this, cx| this.header_actions(window, cx))
     }
 }
 
@@ -1229,6 +1254,218 @@ impl Dock {
                 }),
             )
     }
+
+    /// The header of the bottom dock: text tabs for project diagnostics, the
+    /// log and each panel docked here at the left; the active panel's own
+    /// buttons, maximize and close at the right.
+    fn render_bottom_strip(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let label_size = LabelSize::Custom(rems(BOTTOM_STRIP_TAB_TEXT_SIZE / window.rem_size()));
+
+        // Project diagnostics live in a crate that depends on this one, so the
+        // action is looked up by name. Without it the tab is left out.
+        let problems_tab = cx
+            .build_action("diagnostics::Deploy", None)
+            .ok()
+            .map(|action| {
+                bottom_strip_action_tab("bottom-strip-problems", "Problems", action, label_size, cx)
+            });
+        let output_tab = bottom_strip_action_tab(
+            "bottom-strip-output",
+            "Output",
+            crate::OpenLog.boxed_clone(),
+            label_size,
+            cx,
+        );
+        let panel_tabs = self
+            .panel_entries
+            .iter()
+            .enumerate()
+            .filter_map(|(panel_index, entry)| {
+                entry.panel.icon(window, cx)?;
+                let title = bottom_strip_title(entry.panel.as_ref(), window, cx)?;
+                let tooltip = entry.panel.icon_tooltip(window, cx)?;
+                let action = entry.panel.toggle_action(window, cx);
+                let is_active = Some(panel_index) == self.active_panel_index;
+                Some(
+                    bottom_strip_tab(
+                        entry.panel.persistent_name(),
+                        title,
+                        is_active,
+                        label_size,
+                        cx,
+                    )
+                    .tooltip(move |_window, cx| Tooltip::for_action(tooltip, &*action, cx))
+                    .on_click(cx.listener(
+                        move |dock, _: &ClickEvent, window, cx| {
+                            dock.activate_panel_from_view_switcher(panel_index, window, cx);
+                        },
+                    )),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let active_panel = self.active_panel().cloned();
+        let header_actions = active_panel
+            .as_ref()
+            .and_then(|panel| panel.header_actions(window, cx));
+        let is_zoomed = active_panel
+            .as_ref()
+            .is_some_and(|panel| panel.is_zoomed(window, cx));
+
+        let maximize_button = panel_header_button_frame(cx).child(
+            panel_header_icon_button(
+                "bottom-strip-maximize",
+                if is_zoomed {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronUp
+                },
+                window,
+                cx,
+            )
+            .tooltip(move |_window, cx| {
+                Tooltip::for_action(
+                    if is_zoomed {
+                        "Restore Panel Size"
+                    } else {
+                        "Maximize Panel Size"
+                    },
+                    &crate::ToggleZoom,
+                    cx,
+                )
+            })
+            .on_click(cx.listener(|dock, _: &ClickEvent, window, cx| {
+                // Panels handle zoom for the focused panel, so focus moves there first.
+                if let Some(panel) = dock.active_panel().cloned() {
+                    panel.activation_focus_handle(cx).focus(window, cx);
+                }
+                window.dispatch_action(crate::ToggleZoom.boxed_clone(), cx);
+            })),
+        );
+        let close_button = panel_header_button_frame(cx).child(
+            panel_header_icon_button("bottom-strip-close", IconName::Close, window, cx)
+                .tooltip(|_window, cx| {
+                    Tooltip::for_action("Hide Panel", &crate::ToggleBottomDock, cx)
+                })
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(crate::ToggleBottomDock.boxed_clone(), cx)
+                }),
+        );
+
+        h_flex()
+            .flex_none()
+            .w_full()
+            .h(Chrome::TAB_BAR_HEIGHT)
+            .px(BOTTOM_STRIP_PADDING_X)
+            .justify_between()
+            .bg(cx.theme().colors().panel_background)
+            .child(
+                h_flex()
+                    .flex_none()
+                    .pl(BOTTOM_STRIP_TABS_PADDING_LEFT)
+                    .children(problems_tab)
+                    .child(output_tab)
+                    .children(panel_tabs),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap(PANEL_HEADER_BUTTON_GAP)
+                    .children(header_actions)
+                    .child(maximize_button)
+                    .child(close_button),
+            )
+    }
+}
+
+/// The name of a bottom dock panel's tab in the header strip, in the words
+/// Cursor uses for the views it shares with Zed.
+fn bottom_strip_title(panel: &dyn PanelHandle, window: &Window, cx: &App) -> Option<SharedString> {
+    if panel.persistent_name() == "DebugPanel" {
+        return Some("Debug Console".into());
+    }
+    let tooltip = panel.icon_tooltip(window, cx)?;
+    Some(tooltip.strip_suffix(" Panel").unwrap_or(tooltip).into())
+}
+
+fn bottom_strip_tab(
+    id: impl Into<ElementId>,
+    title: impl Into<SharedString>,
+    is_active: bool,
+    label_size: LabelSize,
+    cx: &App,
+) -> Stateful<Div> {
+    let hover_background = Chrome::hover_background(cx);
+    let text_color = if is_active {
+        cx.theme().colors().text
+    } else {
+        Chrome::sidebar_foreground(cx)
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(BOTTOM_STRIP_TAB_HEIGHT)
+        .px(BOTTOM_STRIP_TAB_PADDING_X)
+        .m(BOTTOM_STRIP_TAB_MARGIN)
+        .rounded(BOTTOM_STRIP_TAB_RADIUS)
+        .cursor_pointer()
+        .when(is_active, |this| this.bg(hover_background))
+        .hover(move |style| style.bg(hover_background))
+        .child(
+            Label::new(title)
+                .size(label_size)
+                .weight(FontWeight::MEDIUM)
+                .color(Color::Custom(text_color)),
+        )
+}
+
+/// A strip tab that opens a view in the center instead of a panel, so it is
+/// never shown as active.
+fn bottom_strip_action_tab(
+    id: &'static str,
+    title: &'static str,
+    action: Box<dyn Action>,
+    label_size: LabelSize,
+    cx: &App,
+) -> Stateful<Div> {
+    let tooltip_action = action.boxed_clone();
+    bottom_strip_tab(id, title, false, label_size, cx)
+        .tooltip(move |_window, cx| Tooltip::for_action(title, &*tooltip_action, cx))
+        .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+}
+
+/// Holds a button of the bottom dock's header strip and draws its hover fill,
+/// which `ButtonLike` can only draw with its own corner radius.
+pub fn panel_header_button_frame(cx: &App) -> Div {
+    let hover_background = Chrome::hover_background(cx);
+    div()
+        .flex_none()
+        .rounded(PANEL_HEADER_BUTTON_RADIUS)
+        .hover(move |style| style.bg(hover_background))
+}
+
+/// A 22 px square button with a 16 px icon for the bottom dock's header strip.
+/// Panels build their `Panel::header_actions` from it so the row matches.
+pub fn panel_header_icon_button(
+    id: impl Into<ElementId>,
+    icon: IconName,
+    window: &Window,
+    cx: &App,
+) -> ButtonLike {
+    ButtonLike::new(id)
+        .style(ButtonStyle::Transparent)
+        .size(ButtonSize::None)
+        .width(Chrome::ICON_BUTTON_SIZE)
+        .height(Chrome::ICON_BUTTON_SIZE.into())
+        .child(
+            Icon::new(icon)
+                .size(IconSize::Custom(rems(
+                    Chrome::ICON_SIZE / window.rem_size(),
+                )))
+                .color(Color::Custom(Chrome::title_bar_foreground(cx))),
+        )
 }
 
 fn view_switcher_button(
@@ -1268,7 +1505,11 @@ impl Render for Dock {
         let dispatch_context = Self::dispatch_context();
         if let Some(entry) = self.visible_entry() {
             let position = self.position;
-            let show_view_switcher = position == DockPosition::Left;
+            let header_strip = match position {
+                DockPosition::Left => Some(self.render_view_switcher(window, cx)),
+                DockPosition::Bottom => Some(self.render_bottom_strip(window, cx)),
+                DockPosition::Right => None,
+            };
             let create_resize_handle = || {
                 let handle = div()
                     .id("resize-handle")
@@ -1346,7 +1587,7 @@ impl Render for Dock {
                 .map(|this| match self.position() {
                     DockPosition::Left => this.border_r_1(),
                     DockPosition::Right => this.border_l_1(),
-                    DockPosition::Bottom => this.border_t_1(),
+                    DockPosition::Bottom => this.border_t_1().border_color(Chrome::divider(cx)),
                 })
                 .child(
                     div()
@@ -1355,19 +1596,16 @@ impl Render for Dock {
                             Axis::Vertical => this.h_full().w_full(),
                         })
                         .map(|this| {
-                            if show_view_switcher {
-                                this.flex()
-                                    .flex_col()
-                                    .child(self.render_view_switcher(window, cx))
-                                    .child(
-                                        entry.panel.to_any().cached(
-                                            StyleRefinement::default()
-                                                .v_flex()
-                                                .flex_1()
-                                                .min_h_0()
-                                                .w_full(),
-                                        ),
-                                    )
+                            if let Some(header_strip) = header_strip {
+                                this.flex().flex_col().child(header_strip).child(
+                                    entry.panel.to_any().cached(
+                                        StyleRefinement::default()
+                                            .v_flex()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .w_full(),
+                                    ),
+                                )
                             } else {
                                 this.child(
                                     entry
