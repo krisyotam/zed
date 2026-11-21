@@ -1,8 +1,13 @@
 use gpui::{AnyElement, ScrollHandle};
 use smallvec::SmallVec;
 
-use crate::Tab;
 use crate::prelude::*;
+use crate::{Chrome, Tab};
+
+/// Space between the icon buttons at either end of the tab bar.
+const TAB_BAR_BUTTON_GAP: Pixels = px(2.);
+/// Space between the outermost icon button and the edge of the tab bar.
+const TAB_BAR_EDGE_PADDING: Pixels = px(8.);
 
 #[derive(IntoElement, RegisterComponent)]
 pub struct TabBar {
@@ -91,23 +96,25 @@ impl ParentElement for TabBar {
 
 impl RenderOnce for TabBar {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let divider = Chrome::divider(cx);
+
         div()
             .id(self.id)
             .group("tab_bar")
             .flex()
             .flex_none()
             .w_full()
-            .h(Tab::container_height(cx))
+            .h(Chrome::TAB_BAR_HEIGHT)
             .bg(cx.theme().colors().tab_bar_background)
             .when(!self.start_children.is_empty(), |this| {
                 this.child(
                     h_flex()
                         .flex_none()
-                        .gap(DynamicSpacing::Base04.rems(cx))
-                        .px(DynamicSpacing::Base06.rems(cx))
+                        .h_full()
+                        .gap(TAB_BAR_BUTTON_GAP)
+                        .px(TAB_BAR_EDGE_PADDING)
                         .border_b_1()
-                        .border_r_1()
-                        .border_color(cx.theme().colors().border)
+                        .border_color(divider)
                         .children(self.start_children),
                 )
             })
@@ -124,12 +131,13 @@ impl RenderOnce for TabBar {
                             .left_0()
                             .size_full()
                             .border_b_1()
-                            .border_color(cx.theme().colors().border),
+                            .border_color(divider),
                     )
                     .child(
                         h_flex()
                             .id("tabs")
                             .flex_grow_1()
+                            .h_full()
                             .overflow_x_scroll()
                             .when_some(self.scroll_handle, |cx, scroll_handle| {
                                 cx.track_scroll(&scroll_handle)
@@ -141,11 +149,12 @@ impl RenderOnce for TabBar {
                 this.child(
                     h_flex()
                         .flex_none()
-                        .gap(DynamicSpacing::Base04.rems(cx))
-                        .px(DynamicSpacing::Base06.rems(cx))
-                        .border_color(cx.theme().colors().border)
+                        .h_full()
+                        .gap(TAB_BAR_BUTTON_GAP)
+                        .pl(TAB_BAR_BUTTON_GAP)
+                        .pr(TAB_BAR_EDGE_PADDING)
                         .border_b_1()
-                        .border_l_1()
+                        .border_color(divider)
                         .children(self.end_children),
                 )
             })

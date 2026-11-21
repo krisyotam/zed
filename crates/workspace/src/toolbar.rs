@@ -6,7 +6,11 @@ use gpui::{
 use language::LanguageRegistry;
 use std::sync::Arc;
 use ui::prelude::*;
-use ui::{h_flex, v_flex};
+use ui::{Chrome, h_flex, v_flex};
+
+/// Inset of the toolbar's first row from the pane edges. The breadcrumbs add
+/// the rest of Cursor's 16 px themselves.
+const TOOLBAR_EDGE_PADDING: Pixels = px(8.);
 
 pub struct PaneSearchBarCallbacks {
     pub setup_search_bar:
@@ -112,32 +116,39 @@ impl Render for Toolbar {
             return div();
         }
 
-        let secondary_items = self.secondary_items().map(|item| item.to_any());
+        let secondary_items = self
+            .secondary_items()
+            .map(|item| item.to_any())
+            .collect::<Vec<_>>();
 
         let has_left_items = self.left_items().count() > 0;
         let has_right_items = self.right_items().count() > 0;
+        let has_primary_items = has_left_items || has_right_items;
+        let has_secondary_items = !secondary_items.is_empty();
 
+        // The primary row is the breadcrumb row under the tabs, which has no
+        // border of its own. Rows added below it, such as the search bar, keep
+        // a border that separates them from the editor.
         v_flex()
             .group("toolbar")
             .relative()
-            .py(DynamicSpacing::Base06.rems(cx))
-            .px(DynamicSpacing::Base08.rems(cx))
-            .when(has_left_items || has_right_items, |this| {
-                this.gap(DynamicSpacing::Base06.rems(cx))
-            })
-            .border_b_1()
-            .border_color(cx.theme().colors().border_variant)
             .bg(cx.theme().colors().toolbar_background)
-            .when(has_left_items || has_right_items, |this| {
+            .when(has_secondary_items, |this| {
+                this.border_b_1()
+                    .border_color(cx.theme().colors().border_variant)
+            })
+            .when(has_primary_items, |this| {
                 this.child(
                     h_flex()
+                        .min_h(Chrome::BREADCRUMBS_HEIGHT)
+                        .px(TOOLBAR_EDGE_PADDING)
                         .items_start()
                         .justify_between()
                         .gap(DynamicSpacing::Base08.rems(cx))
                         .when(has_left_items, |this| {
                             this.child(
                                 h_flex()
-                                    .min_h_8()
+                                    .min_h(Chrome::BREADCRUMBS_HEIGHT)
                                     .flex_auto()
                                     .justify_start()
                                     .overflow_x_hidden()
@@ -147,7 +158,7 @@ impl Render for Toolbar {
                         .when(has_right_items, |this| {
                             this.child(
                                 h_flex()
-                                    .h_8()
+                                    .h(Chrome::BREADCRUMBS_HEIGHT)
                                     .flex_row_reverse()
                                     .when(has_left_items, |this| this.flex_none())
                                     .justify_end()
@@ -156,7 +167,18 @@ impl Render for Toolbar {
                         }),
                 )
             })
-            .children(secondary_items)
+            .when(has_secondary_items, |this| {
+                this.child(
+                    v_flex()
+                        .px(DynamicSpacing::Base08.rems(cx))
+                        .pb(DynamicSpacing::Base06.rems(cx))
+                        .when(!has_primary_items, |this| {
+                            this.pt(DynamicSpacing::Base06.rems(cx))
+                        })
+                        .gap(DynamicSpacing::Base06.rems(cx))
+                        .children(secondary_items),
+                )
+            })
     }
 }
 

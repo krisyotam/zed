@@ -3,10 +3,14 @@ use std::cmp::Ordering;
 use gpui::{AnyElement, IntoElement, Stateful};
 use smallvec::SmallVec;
 
+use crate::Chrome;
 use crate::prelude::*;
 
-const START_TAB_SLOT_SIZE: Pixels = px(12.);
-const END_TAB_SLOT_SIZE: Pixels = px(14.);
+/// Space between the tab's leading edge and its first child.
+const TAB_EDGE_PADDING: Pixels = px(10.);
+/// Width of the area that holds the close button, with room on either side of it.
+const END_SLOT_WIDTH: Pixels = px(28.);
+const START_SLOT_GAP: Pixels = px(6.);
 
 /// The position of a [`Tab`] within a list of tabs.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -33,7 +37,6 @@ pub enum TabCloseSide {
 pub struct Tab {
     div: Stateful<Div>,
     selected: bool,
-    position: TabPosition,
     close_side: TabCloseSide,
     start_slot: Option<AnyElement>,
     end_slot: Option<AnyElement>,
@@ -48,17 +51,11 @@ impl Tab {
                 .id(id.clone())
                 .debug_selector(|| format!("TAB-{}", id)),
             selected: false,
-            position: TabPosition::First,
             close_side: TabCloseSide::End,
             start_slot: None,
             end_slot: None,
             children: SmallVec::new(),
         }
-    }
-
-    pub fn position(mut self, position: TabPosition) -> Self {
-        self.position = position;
-        self
     }
 
     pub fn close_side(mut self, close_side: TabCloseSide) -> Self {
@@ -76,12 +73,13 @@ impl Tab {
         self
     }
 
-    pub fn content_height(cx: &App) -> Pixels {
-        DynamicSpacing::Base32.px(cx) - px(1.)
+    /// Height of a header row that sits beside a tab bar, less its bottom border.
+    pub fn content_height(_cx: &App) -> Pixels {
+        Chrome::TAB_BAR_HEIGHT - px(1.)
     }
 
-    pub fn container_height(cx: &App) -> Pixels {
-        DynamicSpacing::Base32.px(cx)
+    pub fn container_height(_cx: &App) -> Pixels {
+        Chrome::TAB_BAR_HEIGHT
     }
 }
 
@@ -109,74 +107,77 @@ impl ParentElement for Tab {
 impl RenderOnce for Tab {
     #[allow(refining_impl_trait)]
     fn render(self, _: &mut Window, cx: &mut App) -> Stateful<Div> {
-        let (text_color, tab_bg, _tab_hover_bg, _tab_active_bg) = match self.selected {
-            false => (
-                cx.theme().colors().text_muted,
-                cx.theme().colors().tab_inactive_background,
-                cx.theme().colors().ghost_element_hover,
-                cx.theme().colors().ghost_element_active,
-            ),
-            true => (
+        let (text_color, tab_background) = if self.selected {
+            (
                 cx.theme().colors().text,
                 cx.theme().colors().tab_active_background,
-                cx.theme().colors().element_hover,
-                cx.theme().colors().element_active,
-            ),
+            )
+        } else {
+            (
+                Chrome::inactive_tab_foreground(cx),
+                cx.theme().colors().tab_inactive_background,
+            )
         };
+        let divider = Chrome::divider(cx);
 
-        let (start_slot, end_slot) = {
-            let start_slot = h_flex()
-                .size(START_TAB_SLOT_SIZE)
-                .justify_center()
-                .children(self.start_slot);
+        let start_slot = self.start_slot.map(|start_slot| {
+            h_flex()
+                .flex_none()
+                .map(|this| match self.close_side {
+                    TabCloseSide::End => this.mr(START_SLOT_GAP),
+                    TabCloseSide::Start => this.ml(START_SLOT_GAP),
+                })
+                .child(start_slot)
+        });
 
-            let end_slot = h_flex()
-                .size(END_TAB_SLOT_SIZE)
-                .justify_center()
-                .children(self.end_slot);
+        let end_slot = h_flex()
+            .flex_none()
+            .h_full()
+            .w(END_SLOT_WIDTH)
+            .justify_center()
+            .children(self.end_slot);
 
-            match self.close_side {
-                TabCloseSide::End => (start_slot, end_slot),
-                TabCloseSide::Start => (end_slot, start_slot),
-            }
-        };
-
-        self.div
-            .h(Tab::container_height(cx))
-            .bg(tab_bg)
-            .border_color(cx.theme().colors().border)
-            .map(|this| match self.position {
-                TabPosition::First => {
-                    if self.selected {
-                        this.pl_px().border_r_1().pb_px()
-                    } else {
-                        this.pl_px().pr_px().border_b_1()
-                    }
-                }
-                TabPosition::Last => {
-                    if self.selected {
-                        this.border_l_1().border_r_1().pb_px()
-                    } else {
-                        this.pl_px().border_b_1().border_r_1()
-                    }
-                }
-                TabPosition::Middle(Ordering::Equal) => this.border_l_1().border_r_1().pb_px(),
-                TabPosition::Middle(Ordering::Less) => this.border_l_1().pr_px().border_b_1(),
-                TabPosition::Middle(Ordering::Greater) => this.border_r_1().pl_px().border_b_1(),
-            })
-            .cursor_pointer()
-            .child(
-                h_flex()
-                    .group("")
-                    .relative()
-                    .h(Tab::content_height(cx))
-                    .px(DynamicSpacing::Base04.px(cx))
-                    .gap(DynamicSpacing::Base04.rems(cx))
-                    .text_color(text_color)
-                    .child(start_slot)
+        let content = h_flex()
+            .group("")
+            .relative()
+            .h_full()
+            .text_color(text_color)
+            .map(|this| match self.close_side {
+                TabCloseSide::End => this
+                    .pl(TAB_EDGE_PADDING)
+                    .children(start_slot)
                     .children(self.children)
                     .child(end_slot),
-            )
+                TabCloseSide::Start => this
+                    .pr(TAB_EDGE_PADDING)
+                    .child(end_slot)
+                    .children(self.children)
+                    .children(start_slot),
+            });
+
+        // The tab bar draws its bottom border behind the tabs, so every tab
+        // except the active one redraws it to let the active tab open into
+        // the editor below.
+        let bottom_border = (!self.selected).then(|| {
+            div()
+                .absolute()
+                .left_0()
+                .bottom_0()
+                .w_full()
+                .h(px(1.))
+                .bg(divider)
+        });
+
+        self.div
+            .relative()
+            .flex_none()
+            .h(Chrome::TAB_BAR_HEIGHT)
+            .bg(tab_background)
+            .border_r_1()
+            .border_color(divider)
+            .cursor_pointer()
+            .child(content)
+            .children(bottom_border)
     }
 }
 
@@ -208,24 +209,10 @@ impl Component for Tab {
                             .into_any_element(),
                     ),
                     single_example(
-                        "First",
-                        Tab::new("first")
-                            .position(TabPosition::First)
-                            .child("First Tab")
-                            .into_any_element(),
-                    ),
-                    single_example(
-                        "Middle",
-                        Tab::new("middle")
-                            .position(TabPosition::Middle(Ordering::Equal))
-                            .child("Middle Tab")
-                            .into_any_element(),
-                    ),
-                    single_example(
-                        "Last",
-                        Tab::new("last")
-                            .position(TabPosition::Last)
-                            .child("Last Tab")
+                        "Close On Start",
+                        Tab::new("close_on_start")
+                            .close_side(TabCloseSide::Start)
+                            .child("Close On Start")
                             .into_any_element(),
                     ),
                 ],

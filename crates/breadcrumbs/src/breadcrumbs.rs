@@ -1,7 +1,7 @@
 use gpui::{
     AnyElement, App, Context, EventEmitter, Font, Global, IntoElement, Render, Subscription, Window,
 };
-use ui::prelude::*;
+use ui::{Chrome, prelude::*};
 use workspace::{
     ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
     item::{HighlightedText, ItemEvent, ItemHandle},
@@ -47,10 +47,12 @@ impl EventEmitter<ToolbarItemEvent> for Breadcrumbs {}
 
 impl Render for Breadcrumbs {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The toolbar row is already inset by half of Cursor's 16 px.
         let element = h_flex()
             .id("breadcrumb-container")
             .flex_grow_1()
-            .h_8()
+            .h(Chrome::BREADCRUMBS_HEIGHT)
+            .pl(px(8.))
             .overflow_x_scroll()
             .text_ui(cx);
 
@@ -65,15 +67,17 @@ impl Render for Breadcrumbs {
         let prefix_element = active_item.breadcrumb_prefix(window, cx);
 
         if let Some(render_fn) = cx.try_global::<RenderBreadcrumbText>() {
-            (render_fn.0)(
-                segments,
-                breadcrumb_font,
-                prefix_element,
-                active_item.as_ref(),
-                false,
-                window,
-                cx,
-            )
+            element
+                .child((render_fn.0)(
+                    segments,
+                    breadcrumb_font,
+                    prefix_element,
+                    active_item.as_ref(),
+                    false,
+                    window,
+                    cx,
+                ))
+                .into_any_element()
         } else {
             element.into_any_element()
         }

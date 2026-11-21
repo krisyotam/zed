@@ -88,7 +88,7 @@ use text::BufferId;
 use theme::{ActiveTheme, Appearance, PlayerColor};
 use theme_settings::BufferLineHeight;
 use ui::utils::ensure_minimum_contrast;
-use ui::{ButtonLike, POPOVER_Y_PADDING, Tooltip, prelude::*, scrollbars::ShowScrollbar};
+use ui::{ButtonLike, Chrome, POPOVER_Y_PADDING, Tooltip, prelude::*, scrollbars::ShowScrollbar};
 use unicode_segmentation::UnicodeSegmentation;
 use util::{ResultExt, debug_panic};
 use workspace::{
@@ -6749,6 +6749,10 @@ pub fn render_breadcrumb_text(
     window: &mut Window,
     cx: &App,
 ) -> gpui::AnyElement {
+    if !multibuffer_header {
+        return render_toolbar_breadcrumbs(segments, prefix, active_item, window, cx);
+    }
+
     const MAX_SEGMENTS: usize = 12;
 
     let element = h_flex().flex_grow_1().text_ui(cx);
@@ -6895,6 +6899,148 @@ pub fn render_breadcrumb_text(
             .child(breadcrumbs)
             .into_any_element(),
     }
+}
+
+/// Gap between the file icon and the file name in the breadcrumb row.
+const BREADCRUMB_ICON_GAP: Pixels = px(6.);
+
+/// Renders the breadcrumb row under the tabs as Cursor does: every path
+/// component and outline symbol in the UI font, separated by chevrons, with
+/// the file icon before the file name.
+fn render_toolbar_breadcrumbs(
+    segments: Vec<HighlightedText>,
+    prefix: Option<gpui::AnyElement>,
+    active_item: &dyn ItemHandle,
+    window: &mut Window,
+    cx: &App,
+) -> gpui::AnyElement {
+    let foreground = Chrome::sidebar_foreground(cx);
+    let icon_size = IconSize::Custom(rems(
+        f32::from(Chrome::ICON_SIZE) / f32::from(window.rem_size()),
+    ));
+    let editor = active_item.downcast::<Editor>();
+    let has_project_path = active_item.project_path(cx).is_some();
+    // A custom header replaces the path, so it must not be split into folders.
+    let shows_file_path = has_project_path
+        && editor
+            .as_ref()
+            .is_none_or(|editor| editor.read(cx).breadcrumb_header.is_none());
+    let emphasize_file =
+        !workspace::TabBarSettings::get_global(cx).show && active_item.is_dirty(cx);
+
+    let mut segments = segments.into_iter();
+    let mut labels = Vec::new();
+    let mut file_label_index = None;
+    if shows_file_path && let Some(path) = segments.next() {
+        labels.extend(
+            path.text
+                .split(['/', '\\'])
+                .filter(|component| !component.is_empty())
+                .map(|component| SharedString::from(component.to_string())),
+        );
+        file_label_index = labels.len().checked_sub(1);
+    }
+    labels.extend(segments.map(|segment| SharedString::from(segment.text.replace('\n', " "))));
+
+    let mut file_icon = active_item
+        .tab_icon(window, cx)
+        .map(|icon| icon.size(icon_size).into_any_element())
+        .or(prefix);
+
+    let mut children = Vec::new();
+    for (index, label) in labels.into_iter().enumerate() {
+        if index > 0 {
+            children.push(
+                Icon::new(IconName::ChevronRight)
+                    .size(icon_size)
+                    .color(Color::Custom(foreground))
+                    .into_any_element(),
+            );
+        }
+        let is_file = Some(index) == file_label_index;
+        children.push(
+            h_flex()
+                .flex_none()
+                .gap(BREADCRUMB_ICON_GAP)
+                .when(is_file, |this| this.children(file_icon.take()))
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .when(is_file && emphasize_file, |this| {
+                            this.font_weight(FontWeight::BOLD)
+                                .text_color(cx.theme().colors().text)
+                        })
+                        .child(label),
+                )
+                .into_any_element(),
+        );
+    }
+
+    let row = h_flex()
+        .id("breadcrumb_container")
+        .flex_none()
+        .h_full()
+        .font_ui(cx)
+        .text_size(Chrome::TEXT_SIZE)
+        .text_color(foreground)
+        .children(children);
+
+    let Some(editor) = editor else {
+        return row.into_any_element();
+    };
+    let focus_handle = editor.focus_handle(cx);
+    let editor = editor.downgrade();
+
+    row.cursor_pointer()
+        .tooltip(Tooltip::element(move |_window, cx| {
+            v_flex()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .justify_between()
+                        .child(Label::new("Show Symbol Outline"))
+                        .child(ui::KeyBinding::for_action_in(
+                            &zed_actions::outline::ToggleOutline,
+                            &focus_handle,
+                            cx,
+                        )),
+                )
+                .when(has_project_path, |this| {
+                    this.child(
+                        h_flex()
+                            .gap_1()
+                            .justify_between()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(cx.theme().colors().border_variant)
+                            .child(Label::new("Right-Click to Copy Path")),
+                    )
+                })
+                .into_any_element()
+        }))
+        .on_click({
+            let editor = editor.clone();
+            move |_, window, cx| {
+                if let Some((editor, callback)) = editor
+                    .upgrade()
+                    .zip(zed_actions::outline::TOGGLE_OUTLINE.get())
+                {
+                    callback(editor.to_any_view(), window, cx);
+                }
+            }
+        })
+        .when(has_project_path, |this| {
+            this.on_mouse_up(MouseButton::Right, move |_, _, cx| {
+                if let Some(abs_path) = editor.upgrade().and_then(|editor| {
+                    editor.update(cx, |editor, cx| editor.target_file_abs_path(cx))
+                }) && let Some(path_str) = abs_path.to_str()
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(path_str.to_string()));
+                }
+            })
+        })
+        .into_any_element()
 }
 
 fn apply_dirty_filename_style(

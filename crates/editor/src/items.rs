@@ -42,9 +42,9 @@ use std::{
     sync::Arc,
 };
 use text::{BufferId, BufferSnapshot, OffsetRangeExt, Selection, ToPoint as _};
-use ui::{IconDecorationKind, prelude::*};
+use ui::{Chrome, IconDecorationKind, prelude::*};
 use util::{ResultExt, TryFutureExt, debug_panic, paths::PathExt, rel_path::RelPath};
-use workspace::item::{Dedup, ItemSettings, SerializableItem, TabContentParams};
+use workspace::item::{Dedup, ItemSettings, SerializableItem, ShowDiagnostics, TabContentParams};
 use workspace::{
     CollaboratorId, ItemId, ItemNavHistory, ToolbarItemLocation, ViewId, Workspace, WorkspaceId,
     invalid_item_view::InvalidItemView,
@@ -64,6 +64,47 @@ use zed_actions::preview::{
 };
 
 pub const MAX_TAB_TITLE_LEN: usize = 24;
+/// Gap between a tab's label, its description and its status badge.
+const TAB_LABEL_GAP: Pixels = px(6.);
+const TAB_BADGE_TEXT_SIZE: Pixels = px(11.);
+/// Error counts above this show as "9+" in a tab's badge, as in Cursor.
+const MAX_TAB_BADGE_COUNT: usize = 9;
+
+/// How a tab label reflects the file's git status and diagnostics: the label
+/// color and the short badge drawn after it.
+struct TabDecoration {
+    color: Color,
+    badge: Option<SharedString>,
+}
+
+/// Labels are sized in rems and the rem follows the UI font size, so an exact
+/// pixel size has to be converted.
+fn chrome_label_size(size: Pixels, window: &Window) -> LabelSize {
+    LabelSize::Custom(rems(f32::from(size) / f32::from(window.rem_size())))
+}
+
+fn tab_decoration_for_git_status(git_status: GitSummary, ignored: bool) -> Option<TabDecoration> {
+    let tracked = git_status.index + git_status.worktree;
+    let (color, badge) = if git_status.conflict > 0 {
+        (Color::Conflict, Some("!"))
+    } else if tracked.deleted > 0 {
+        (Color::Deleted, Some("D"))
+    } else if tracked.modified > 0 {
+        (Color::Modified, Some("M"))
+    } else if tracked.added > 0 {
+        (Color::Created, Some("A"))
+    } else if git_status.untracked > 0 {
+        (Color::Created, Some("U"))
+    } else if ignored {
+        (Color::Ignored, None)
+    } else {
+        return None;
+    };
+    Some(TabDecoration {
+        color,
+        badge: badge.map(SharedString::new_static),
+    })
+}
 
 impl FollowableItem for Editor {
     fn remote_id(&self) -> Option<ViewId> {
@@ -745,36 +786,23 @@ impl Item for Editor {
                     .and_then(|path| FileIcons::get_icon(Path::new(&*path), cx))
             })
             .flatten()
-            .map(Icon::from_path)
+            .map(|icon_path| {
+                let color = theme::file_icon_color(&icon_path, cx.theme().appearance())
+                    .map(Color::Custom)
+                    .unwrap_or(Color::Muted);
+                Icon::from_path(icon_path).color(color)
+            })
     }
 
-    fn tab_content(&self, params: TabContentParams, _: &Window, cx: &App) -> AnyElement {
-        let label_color = if ItemSettings::get_global(cx).git_status {
-            self.buffer()
-                .read(cx)
-                .as_singleton()
-                .and_then(|buffer| {
-                    let buffer = buffer.read(cx);
-                    let path = buffer.project_path(cx)?;
-                    let buffer_id = buffer.remote_id();
-                    let project = self.project()?.read(cx);
-                    let entry = project.entry_for_path(&path, cx)?;
-                    let (repo, repo_path) = project
-                        .git_store()
-                        .read(cx)
-                        .repository_and_path_for_buffer_id(buffer_id, cx)?;
-                    let status = repo.read(cx).status_for_path(&repo_path)?.status;
-
-                    Some(entry_git_aware_label_color(
-                        status.summary(),
-                        entry.is_ignored,
-                        params.selected,
-                    ))
-                })
-                .unwrap_or_else(|| entry_label_color(params.selected))
-        } else {
-            entry_label_color(params.selected)
+    fn tab_content(&self, params: TabContentParams, window: &Window, cx: &App) -> AnyElement {
+        let decoration = self.tab_decoration(cx);
+        let label_color = match &decoration {
+            Some(decoration) => decoration.color,
+            None if params.selected => Color::Default,
+            None => Color::Custom(Chrome::inactive_tab_foreground(cx)),
         };
+        let badge = decoration
+            .and_then(|decoration| decoration.badge.map(|badge| (badge, decoration.color)));
 
         let description = params.detail.and_then(|detail| {
             let path = path_for_buffer(&self.buffer, detail, false, cx)?;
@@ -799,7 +827,7 @@ impl Item for Editor {
             .is_some_and(|file| file.disk_state().is_deleted());
 
         h_flex()
-            .gap_1()
+            .gap(TAB_LABEL_GAP)
             .when(params.truncate_title_middle, |this| {
                 this.w_full().min_w_0().overflow_hidden()
             })
@@ -812,6 +840,7 @@ impl Item for Editor {
                         params.max_title_len.unwrap_or(MAX_TAB_TITLE_LEN),
                     )
                 })
+                .size(chrome_label_size(Chrome::TEXT_SIZE, window))
                 .color(label_color)
                 .when(params.truncate_title_middle, |this| {
                     this.truncate_middle().flex_1()
@@ -827,6 +856,13 @@ impl Item for Editor {
                             this.truncate_start().flex_shrink()
                         })
                         .color(Color::Muted),
+                )
+            })
+            .when_some(badge, |this, (badge, color)| {
+                this.child(
+                    Label::new(badge)
+                        .size(chrome_label_size(TAB_BADGE_TEXT_SIZE, window))
+                        .color(color),
                 )
             })
             .into_any_element()
@@ -1614,6 +1650,73 @@ fn clip_ranges<'a>(
 impl EventEmitter<SearchEvent> for Editor {}
 
 impl Editor {
+    /// Diagnostics win over git status, as in Cursor: a file with errors shows
+    /// the error color and its error count, a file with only warnings shows
+    /// the warning color and keeps its git letter.
+    fn tab_decoration(&self, cx: &App) -> Option<TabDecoration> {
+        let git_decoration = if ItemSettings::get_global(cx).git_status {
+            self.git_tab_decoration(cx)
+        } else {
+            None
+        };
+        let (error_count, warning_count) = self.tab_diagnostic_counts(cx).unwrap_or((0, 0));
+
+        if error_count > 0 {
+            let badge = if error_count > MAX_TAB_BADGE_COUNT {
+                format!("{MAX_TAB_BADGE_COUNT}+")
+            } else {
+                error_count.to_string()
+            };
+            Some(TabDecoration {
+                color: Color::Error,
+                badge: Some(badge.into()),
+            })
+        } else if warning_count > 0 {
+            Some(TabDecoration {
+                color: Color::Warning,
+                badge: git_decoration.and_then(|decoration| decoration.badge),
+            })
+        } else {
+            git_decoration
+        }
+    }
+
+    fn git_tab_decoration(&self, cx: &App) -> Option<TabDecoration> {
+        let buffer = self.buffer().read(cx).as_singleton()?;
+        let buffer = buffer.read(cx);
+        let path = buffer.project_path(cx)?;
+        let buffer_id = buffer.remote_id();
+        let project = self.project()?.read(cx);
+        let entry = project.entry_for_path(&path, cx)?;
+        let (repo, repo_path) = project
+            .git_store()
+            .read(cx)
+            .repository_and_path_for_buffer_id(buffer_id, cx)?;
+        let status = repo.read(cx).status_for_path(&repo_path)?.status;
+        tab_decoration_for_git_status(status.summary(), entry.is_ignored)
+    }
+
+    /// Error and warning counts for this editor's file, filtered by the
+    /// `tabs.show_diagnostics` setting.
+    fn tab_diagnostic_counts(&self, cx: &App) -> Option<(usize, usize)> {
+        let show_diagnostics = ItemSettings::get_global(cx).show_diagnostics;
+        if show_diagnostics == ShowDiagnostics::Off {
+            return None;
+        }
+        let buffer = self.buffer().read(cx).as_singleton()?;
+        let path = buffer.read(cx).project_path(cx)?;
+        let summary = self
+            .project()?
+            .read(cx)
+            .diagnostic_summary_for_path(&path, cx);
+        let warning_count = if show_diagnostics == ShowDiagnostics::All {
+            summary.warning_count
+        } else {
+            0
+        };
+        Some((summary.error_count, warning_count))
+    }
+
     pub fn update_restoration_data(
         &self,
         cx: &mut Context<Self>,
