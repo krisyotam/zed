@@ -1,4 +1,4 @@
-use gpui::{App, Hsla, Pixels, px};
+use gpui::{App, Hsla, Pixels, px, rgb};
 use theme::{ActiveTheme, Appearance};
 
 /// Foreground levels and fixed sizes of the window chrome that have no theme
@@ -56,6 +56,23 @@ impl Chrome {
     /// Hairlines between parts of the window.
     pub fn divider(cx: &App) -> Hsla {
         Self::ink(cx, 0.07, 0.08)
+    }
+
+    /// Fill of the one primary button on a surface (Commit), which the themes
+    /// have no slot for. These are the button colors of the Cursor themes.
+    pub fn primary_button_background(cx: &App) -> Hsla {
+        match cx.theme().appearance() {
+            Appearance::Dark => rgb(0x81A1C1).into(),
+            Appearance::Light => rgb(0x2778C1).into(),
+        }
+    }
+
+    /// Label and icon color on the primary button.
+    pub fn primary_button_foreground(cx: &App) -> Hsla {
+        match cx.theme().appearance() {
+            Appearance::Dark => rgb(0x191C22).into(),
+            Appearance::Light => rgb(0xFCFCFC).into(),
+        }
     }
 
     /// Fill of a hovered row or button.

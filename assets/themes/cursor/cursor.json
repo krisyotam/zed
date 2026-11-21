@@ -208,6 +208,11 @@
             "font_style": null,
             "font_weight": null
           },
+          "attribute.jsx": {
+            "color": "#aaa0fa",
+            "font_style": "italic",
+            "font_weight": null
+          },
           "boolean": {
             "color": "#82D2CE",
             "font_style": null,
@@ -649,6 +654,11 @@
           "attribute": {
             "color": "#654DC0",
             "font_style": null,
+            "font_weight": null
+          },
+          "attribute.jsx": {
+            "color": "#654DC0",
+            "font_style": "italic",
             "font_weight": null
           },
           "boolean": {

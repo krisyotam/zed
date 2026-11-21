@@ -76,6 +76,7 @@ def syntax(theme, dark):
     bold = s("markup.bold") if dark else plain
     styles = {
         "attribute": style(attribute),
+        "attribute.jsx": style(attribute, "italic"),
         "boolean": style(keyword),
         "comment": style(comment, "italic"),
         "comment.doc": style(comment, "italic"),

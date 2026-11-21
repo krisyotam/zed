@@ -220,6 +220,9 @@ impl ApplicationMenu {
         div()
             .id(format!("{}-menu-item", menu_name))
             .occlude()
+            // The dropdown is drawn with this element's text style, and Cursor
+            // sets its menu bar dropdowns in the menu bar's face.
+            .font_family(crate::chrome_button::TITLE_BAR_FONT_FAMILY)
             .child(
                 PopoverMenu::new(format!("{}-menu-popover", menu_name))
                     .menu(move |window, cx| {

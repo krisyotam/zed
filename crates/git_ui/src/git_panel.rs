@@ -6153,9 +6153,9 @@ impl GitPanel {
         let no_verify = options.no_verify;
         let enabled = can_commit && !self.modal_open;
 
-        let fill = cx.theme().colors().text_accent;
+        let fill = Chrome::primary_button_background(cx);
         let hover_fill = fill.blend(Chrome::hover_background(cx));
-        let label_color = primary_button_label_color(cx);
+        let label_color = Chrome::primary_button_foreground(cx);
         let git_panel = cx.weak_entity();
 
         h_flex()
@@ -8557,14 +8557,6 @@ fn panel_commit_editor_style(cx: &App) -> EditorStyle {
         },
         syntax: cx.theme().syntax().clone(),
         ..Default::default()
-    }
-}
-
-/// Label color of Cursor's primary button, which the themes have no slot for.
-fn primary_button_label_color(cx: &App) -> Hsla {
-    match cx.theme().appearance() {
-        theme::Appearance::Dark => gpui::rgb(0x191C22).into(),
-        theme::Appearance::Light => gpui::rgb(0xFCFCFC).into(),
     }
 }
 
