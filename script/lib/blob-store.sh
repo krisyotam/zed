@@ -7,9 +7,12 @@ function upload_to_blob_store_with_acl
     blob_store_key="$3"
     acl="$4"
 
+    # Import credentials inside curl to keep secrets off process command lines.
     pq_curl --fail --silent --show-error -X PUT -T "$file_to_upload" \
         --aws-sigv4 'aws:amz:nyc3:s3' \
-        --user "${DIGITALOCEAN_SPACES_ACCESS_KEY}:${DIGITALOCEAN_SPACES_SECRET_KEY}" \
+        --variable '%DIGITALOCEAN_SPACES_ACCESS_KEY' \
+        --variable '%DIGITALOCEAN_SPACES_SECRET_KEY' \
+        --expand-user '{{DIGITALOCEAN_SPACES_ACCESS_KEY}}:{{DIGITALOCEAN_SPACES_SECRET_KEY}}' \
         -H "Content-Type: application/octet-stream" \
         -H "x-amz-storage-class:STANDARD" \
         -H "$acl" \
