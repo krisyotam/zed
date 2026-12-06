@@ -184,7 +184,7 @@ async fn main() -> Result<()> {
 }
 
 async fn setup_app_database(config: &Config) -> Result<()> {
-    let db_options = db::ConnectOptions::new(config.database_url.clone());
+    let db_options = db::ConnectOptions::new(db::database_url_with_tls(&config.database_url)?);
     let mut db = Database::new(db_options).await?;
 
     db.initialize_notification_kinds().await?;

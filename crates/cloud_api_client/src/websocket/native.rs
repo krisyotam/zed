@@ -77,7 +77,16 @@ impl CloudApiClient {
         let authorization_header = format!("{} {}", credentials.user_id, credentials.access_token);
 
         Ok(gpui_tokio::Tokio::spawn_result(cx, async move {
+            let roots = rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            };
+            let mut config = http_client_tls::tls_config_builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
             let websocket = WebSocket::connect(connect_url)
+                .with_connector(connector)
                 .with_request(
                     request::Builder::new()
                         .header("Authorization", authorization_header)

@@ -32,7 +32,7 @@ pub struct PrivateKey(RsaPrivateKey);
 /// Generate a public and private key for asymmetric encryption.
 pub fn keypair() -> Result<(PublicKey, PrivateKey)> {
     let mut rng = RsaRngCompat::new();
-    let bits = 2048;
+    let bits = 3072;
     let private_key = RsaPrivateKey::new(&mut rng, bits)?;
     let public_key = RsaPublicKey::from(&private_key);
     Ok((PublicKey(public_key), PrivateKey(private_key)))
@@ -147,6 +147,7 @@ mod tests {
         // * generate a keypair for asymmetric encryption
         // * serialize the public key to send it to the server.
         let (public, private) = keypair().unwrap();
+        assert!(rsa::traits::PublicKeyParts::n(&public.0).bits() >= 3072);
         let public_string = String::try_from(public).unwrap();
         assert_printable(&public_string);
 
@@ -174,6 +175,7 @@ mod tests {
         // * generate a keypair for asymmetric encryption
         // * serialize the public key to send it to the server.
         let (public, private) = keypair().unwrap();
+        assert!(rsa::traits::PublicKeyParts::n(&public.0).bits() >= 3072);
         let public_string = String::try_from(public).unwrap();
         assert_printable(&public_string);
 

@@ -39,18 +39,26 @@ main() {
             ;;
     esac
 
-    if command -v curl >/dev/null 2>&1; then
-        curl () {
-            command curl -fL "$@"
-        }
-    elif command -v wget >/dev/null 2>&1; then
-        curl () {
-            wget -O- "$@"
-        }
-    else
-        echo "Could not find 'curl' or 'wget' in your path"
+    if ! command -v curl >/dev/null 2>&1; then
+        echo "curl with OpenSSL 3.5+ and hybrid key exchange is required" >&2
         exit 1
     fi
+    pq_curl_version=$(command curl --disable --version)
+    case "$pq_curl_version" in
+        *" OpenSSL/3."[5-9].*|*" OpenSSL/3."[1-9][0-9].*|*" OpenSSL/"[4-9].*) ;;
+        *) echo "curl with OpenSSL 3.5+ and X25519MLKEM768 support is required" >&2; exit 1 ;;
+    esac
+    if [ "$platform" = macos ]; then
+        case "$pq_curl_version" in
+            *AppleSecTrust*) ;;
+            *) echo "curl with AppleSecTrust is required to preserve macOS trust" >&2; exit 1 ;;
+        esac
+    fi
+    curl () {
+        command curl --disable --fail --show-error --location \
+            --tlsv1.3 --tls-max 1.3 --curves X25519MLKEM768 \
+            --ca-native --proxy-ca-native --proto '=https' --proto-redir '=https' "$@"
+    }
 
     "$platform" "$@"
 

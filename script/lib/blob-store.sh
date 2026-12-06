@@ -1,3 +1,5 @@
+source "$(dirname "${BASH_SOURCE[0]}")/pq-curl.sh"
+
 function upload_to_blob_store_with_acl
 {
     bucket_name="$1"
@@ -5,19 +7,12 @@ function upload_to_blob_store_with_acl
     blob_store_key="$3"
     acl="$4"
 
-    date=$(date +"%a, %d %b %Y %T %z")
-    content_type="application/octet-stream"
-    storage_type="x-amz-storage-class:STANDARD"
-    string="PUT\n\n${content_type}\n${date}\n${acl}\n${storage_type}\n/${bucket_name}/${blob_store_key}"
-    signature=$(echo -en "${string}" | openssl sha1 -hmac "${DIGITALOCEAN_SPACES_SECRET_KEY}" -binary | base64)
-
-    curl --fail -vv -s -X PUT -T "$file_to_upload" \
-        -H "Host: ${bucket_name}.nyc3.digitaloceanspaces.com" \
-        -H "Date: $date" \
-        -H "Content-Type: $content_type" \
-        -H "$storage_type" \
+    pq_curl --fail --silent --show-error -X PUT -T "$file_to_upload" \
+        --aws-sigv4 'aws:amz:nyc3:s3' \
+        --user "${DIGITALOCEAN_SPACES_ACCESS_KEY}:${DIGITALOCEAN_SPACES_SECRET_KEY}" \
+        -H "Content-Type: application/octet-stream" \
+        -H "x-amz-storage-class:STANDARD" \
         -H "$acl" \
-        -H "Authorization: AWS ${DIGITALOCEAN_SPACES_ACCESS_KEY}:$signature" \
         "https://${bucket_name}.nyc3.digitaloceanspaces.com/${blob_store_key}"
 }
 

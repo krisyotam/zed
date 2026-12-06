@@ -554,6 +554,31 @@ impl settings::Settings for TelemetrySettings {
     }
 }
 
+fn rpc_redirect_url(discovery_url: &str, location: &str) -> Result<Url> {
+    let destination = Url::parse(location).context("invalid collab RPC URL")?;
+    anyhow::ensure!(
+        Url::parse(discovery_url)?.scheme() != "https" || destination.scheme() == "https",
+        "HTTPS RPC discovery must redirect to HTTPS"
+    );
+    Ok(destination)
+}
+
+#[cfg(test)]
+mod rpc_transport_policy_tests {
+    use super::rpc_redirect_url;
+
+    #[test]
+    fn rejects_plaintext_rpc_redirect_before_websocket_connection() {
+        assert!(
+            rpc_redirect_url("https://cloud.invalid/rpc", "http://collab.invalid/rpc").is_err()
+        );
+        assert!(
+            rpc_redirect_url("https://cloud.invalid/rpc", "https://collab.invalid/rpc").is_ok()
+        );
+        assert!(rpc_redirect_url("http://localhost/rpc", "http://localhost/rpc").is_ok());
+    }
+}
+
 impl Client {
     pub fn new(
         clock: Arc<dyn SystemClock>,
@@ -1319,7 +1344,7 @@ impl Client {
                 .to_str()
                 .map_err(EstablishConnectionError::other)?
                 .to_string();
-            Url::parse(&collab_url).with_context(|| format!("parsing collab rpc url {collab_url}"))
+            rpc_redirect_url(&url, &collab_url)
         }
     }
 

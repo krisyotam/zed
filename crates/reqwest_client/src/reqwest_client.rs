@@ -32,7 +32,8 @@ impl ReqwestClient {
     /// reads without a timeout.
     fn builder(read_timeout: Option<Duration>) -> reqwest::ClientBuilder {
         let builder = reqwest::Client::builder()
-            .use_rustls_tls()
+            .use_preconfigured_tls(http_client_tls::tls_config())
+            .redirect(secure_redirect_policy(redirect::Policy::default()))
             .connect_timeout(Duration::from_secs(10))
             // Detect and drop connections that have silently gone bad on a
             // flaky path (NAT timeouts, resets) instead of reusing them. A
@@ -110,14 +111,24 @@ impl ReqwestClient {
             client_has_proxy = false;
         };
 
-        let client = client
-            .use_preconfigured_tls(http_client_tls::tls_config())
-            .build()?;
+        let client = client.build()?;
         let mut client: ReqwestClient = client.into();
         client.proxy = client_has_proxy.then_some(proxy).flatten();
         client.user_agent = Some(user_agent);
         Ok(client)
     }
+}
+
+fn secure_redirect_policy(policy: redirect::Policy) -> redirect::Policy {
+    redirect::Policy::custom(move |attempt| {
+        if attempt.url().scheme() != "https"
+            && attempt.previous().iter().any(|url| url.scheme() == "https")
+        {
+            attempt.error("HTTPS redirects must remain HTTPS")
+        } else {
+            policy.redirect(attempt)
+        }
+    })
 }
 
 pub fn runtime() -> &'static tokio::runtime::Runtime {
@@ -279,8 +290,10 @@ impl http_client::HttpClient for ReqwestClient {
         if let Some(redirect_policy) = parts.extensions.get::<RedirectPolicy>() {
             request = request.redirect_policy(match redirect_policy {
                 RedirectPolicy::NoFollow => redirect::Policy::none(),
-                RedirectPolicy::FollowLimit(limit) => redirect::Policy::limited(*limit as usize),
-                RedirectPolicy::FollowAll => redirect::Policy::limited(100),
+                RedirectPolicy::FollowLimit(limit) => {
+                    secure_redirect_policy(redirect::Policy::limited(*limit as usize))
+                }
+                RedirectPolicy::FollowAll => secure_redirect_policy(redirect::Policy::limited(100)),
             });
         }
         let request = request.body(match body.0 {

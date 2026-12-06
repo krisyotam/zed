@@ -31,6 +31,8 @@ futures.workspace = true
 gpui.workspace = true
 html_to_markdown.workspace = true
 http_client.workspace = true
+http_client_tls.workspace = true
+tokio-rustls = { version = "0.26", default-features = false }
 image.workspace = true
 jupyter-websocket-client.workspace = true
 jupyter-protocol.workspace = true

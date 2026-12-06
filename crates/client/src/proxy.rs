@@ -67,18 +67,6 @@ pub(crate) async fn connect_proxy_stream(
     Ok(Box::new(stream))
 }
 
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-async fn connect_tls_to_proxy(
-    stream: TcpStream,
-    proxy_domain: &str,
-) -> Result<tokio_native_tls::TlsStream<TcpStream>> {
-    use tokio_native_tls::{TlsConnector, native_tls};
-
-    let tls_connector = TlsConnector::from(native_tls::TlsConnector::new()?);
-    Ok(tls_connector.connect(proxy_domain, stream).await?)
-}
-
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
 async fn connect_tls_to_proxy(
     stream: TcpStream,
     proxy_domain: &str,

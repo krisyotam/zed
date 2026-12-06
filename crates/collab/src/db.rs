@@ -59,6 +59,76 @@ pub struct Database {
     pub test_options: Option<DatabaseTestOptions>,
 }
 
+pub fn database_url_with_tls(input: &str) -> anyhow::Result<String> {
+    let url = http_client::Url::parse(input)?;
+    if !matches!(url.scheme(), "postgres" | "postgresql") {
+        return Ok(input.to_string());
+    }
+    let mut host = url.host_str().unwrap_or_default().to_string();
+    let mut socket = host.to_ascii_lowercase().starts_with("%2f");
+    for (key, value) in url.query_pairs() {
+        if key == "host" || key == "hostaddr" {
+            if key == "host" && value.starts_with('/') {
+                socket = true;
+            }
+            host = value.into_owned();
+        }
+    }
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback());
+    if socket || loopback {
+        return Ok(input.to_string());
+    }
+    // Append without re-encoding credentials, certificates, or driver options. SQLx
+    // processes sslmode aliases in order, so this overrides all earlier values.
+    let (address, fragment) = input.split_once('#').unwrap_or((input, ""));
+    let separator = if url.query().is_some() { '&' } else { '?' };
+    let mut secured = format!("{address}{separator}sslmode=verify-full");
+    if input.contains('#') {
+        secured.push('#');
+        secured.push_str(fragment);
+    }
+    Ok(secured)
+}
+
+#[cfg(test)]
+mod transport_policy_tests {
+    use super::database_url_with_tls;
+
+    #[test]
+    fn remote_database_requires_verified_tls_without_reencoding_options() -> anyhow::Result<()> {
+        let url = "postgres://synthetic:synthetic%2Bpassword@db.invalid/data?ssl-mode=disable&sslrootcert=%2Fsynthetic%2Fca.pem&sslcert=client.pem&sslkey=key.pem&application_name=zed&options=-c%20search_path%3Dpublic";
+        assert_eq!(
+            database_url_with_tls(url)?,
+            format!("{url}&sslmode=verify-full")
+        );
+        let url = "postgres://localhost/data?hostaddr=192.0.2.1&sslmode=prefer";
+        assert_eq!(
+            database_url_with_tls(url)?,
+            format!("{url}&sslmode=verify-full")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_deliberate_loopback_socket_and_sqlite_connections() -> anyhow::Result<()> {
+        for url in [
+            "postgres://localhost/data",
+            "postgres://127.0.0.1/data",
+            "postgres://[::1]/data",
+            "postgres:///data?host=%2Fsynthetic%2Fsocket",
+            "postgres://%2Fsynthetic%2Fsocket/data",
+            "sqlite::memory:",
+        ] {
+            assert_eq!(database_url_with_tls(url)?, url);
+        }
+        Ok(())
+    }
+}
+
 // The `Database` type has so many methods that its impl blocks are split into
 // separate files in the `queries` folder.
 impl Database {

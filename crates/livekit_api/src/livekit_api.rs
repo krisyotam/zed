@@ -56,6 +56,16 @@ impl LiveKitClient {
 
         Self {
             http: reqwest::ClientBuilder::new()
+                .use_preconfigured_tls(http_client_tls::tls_config())
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.url().scheme() != "https"
+                        && attempt.previous().iter().any(|url| url.scheme() == "https")
+                    {
+                        attempt.error("HTTPS redirects must remain HTTPS")
+                    } else {
+                        reqwest::redirect::Policy::default().redirect(attempt)
+                    }
+                }))
                 .timeout(Duration::from_secs(5))
                 .build()
                 .unwrap(),

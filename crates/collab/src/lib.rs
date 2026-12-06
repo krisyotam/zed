@@ -222,7 +222,8 @@ pub struct AppState {
 
 impl AppState {
     pub async fn new(config: Config, executor: Executor) -> Result<Arc<Self>> {
-        let mut db_options = db::ConnectOptions::new(config.database_url.clone());
+        let mut db_options =
+            db::ConnectOptions::new(db::database_url_with_tls(&config.database_url)?);
         db_options.max_connections(config.database_max_connections);
         let mut db = Database::new(db_options).await?;
         db.initialize_notification_kinds().await?;
@@ -244,6 +245,16 @@ impl AppState {
 
         let user_agent = format!("Collab/{VERSION} ({})", REVISION.unwrap_or("unknown"));
         let http_client = reqwest::Client::builder()
+            .use_preconfigured_tls(http_client_tls::tls_config())
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.url().scheme() != "https"
+                    && attempt.previous().iter().any(|url| url.scheme() == "https")
+                {
+                    attempt.error("HTTPS redirects must remain HTTPS")
+                } else {
+                    reqwest::redirect::Policy::default().redirect(attempt)
+                }
+            }))
             .user_agent(user_agent)
             .build()
             .context("failed to construct HTTP client")?;

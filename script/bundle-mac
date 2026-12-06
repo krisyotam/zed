@@ -155,7 +155,7 @@ function download_and_unpack() {
         exit 1
     fi
 
-    curl --silent --fail --location "$url" | tar -xvz -C "$temp_dir" -f - $path_to_unpack
+    pq_curl --silent --show-error --fail --location "$url" | tar -xvz -C "$temp_dir" -f - $path_to_unpack
 
     mv "$temp_dir/$path_to_unpack" "$target_path"
 

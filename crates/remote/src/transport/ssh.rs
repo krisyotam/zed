@@ -42,8 +42,7 @@ const SSH_CONNECTION_PROMPT_TIMEOUT: Duration = Duration::from_secs(17);
 pub(crate) struct SshRemoteConnection {
     socket: SshSocket,
     master_process: Mutex<Option<MasterProcess>>,
-    /// Whether `kill()` has been called. Separate from `master_process` because
-    /// reused ControlMaster sessions start with `master_process` as `None`.
+    /// Whether `kill()` has been called.
     killed: AtomicBool,
     remote_binary_path: Option<Arc<RelPath>>,
     ssh_platform: RemotePlatform,
@@ -164,14 +163,7 @@ impl MasterProcess {
         socket_path: &std::path::Path,
         destination: &str,
     ) -> Result<Self> {
-        let args = [
-            "-N",
-            "-o",
-            "ControlPersist=no",
-            "-o",
-            "ControlMaster=yes",
-            "-o",
-        ];
+        let args = ["-N", "-o", "ControlPersist=no", "-o", "ControlMaster=yes"];
 
         let mut master_process = util::command::new_command("ssh");
         master_process
@@ -181,10 +173,10 @@ impl MasterProcess {
             .stderr(Stdio::piped())
             .env("SSH_ASKPASS_REQUIRE", "force")
             .env("SSH_ASKPASS", askpass_script_path)
-            .args(additional_args)
-            .args(args);
+            .args(args)
+            .args(additional_args);
 
-        master_process.arg(format!("ControlPath={}", socket_path.display()));
+        master_process.arg("-S").arg(socket_path);
 
         let process = master_process.arg(&destination).spawn()?;
 
@@ -531,109 +523,154 @@ impl RemoteConnection for SshRemoteConnection {
     }
 }
 
-/// Check if the user already has an active SSH ControlMaster session for the
-/// given destination. See: https://github.com/zed-industries/zed/issues/45271
-#[cfg(not(windows))]
-async fn find_existing_control_master(
-    destination: &str,
-    additional_args: &[String],
-) -> Option<PathBuf> {
-    // Use `ssh -G` to resolve the user's effective SSH config for this host.
-    // This expands ControlPath tokens (%h, %p, %r, %C, etc.) into actual paths.
-    let output = match util::command::new_command("ssh")
-        .args(additional_args)
-        .arg("-G")
-        .arg(destination)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
-    {
-        Ok(output) => output,
-        Err(e) => {
-            log::debug!("failed to run ssh -G: {e}");
-            return None;
-        }
+fn ssh_algorithm_policy(kex: &str, signatures: &str) -> Result<Vec<String>> {
+    let select = |available: &str, allowed: &[&str]| {
+        allowed
+            .iter()
+            .copied()
+            .filter(|name| available.lines().any(|line| line == *name))
+            .collect::<Vec<_>>()
+            .join(",")
     };
+    let groups = select(
+        kex,
+        &[
+            "mlkem768x25519-sha256",
+            "sntrup761x25519-sha512",
+            "sntrup761x25519-sha512@openssh.com",
+        ],
+    );
+    anyhow::ensure!(
+        !groups.is_empty(),
+        "OpenSSH must support ML-KEM or sntrup hybrid key exchange"
+    );
+    let allowed_signatures = [
+        "ssh-mldsa44-ed25519",
+        "ssh-mldsa44-ed25519-cert",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+        "ecdsa-sha2-nistp521",
+        "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+        "rsa-sha2-512",
+        "rsa-sha2-512-cert-v01@openssh.com",
+        "rsa-sha2-256",
+        "rsa-sha2-256-cert-v01@openssh.com",
+    ];
+    let keys = select(signatures, &allowed_signatures);
+    let authority_signatures = select(
+        signatures,
+        &allowed_signatures
+            .iter()
+            .copied()
+            .filter(|name| !name.contains("-cert-") && !name.ends_with("-cert"))
+            .collect::<Vec<_>>(),
+    );
+    anyhow::ensure!(
+        !keys.is_empty() && !authority_signatures.is_empty(),
+        "OpenSSH must support ML-DSA hybrid, P-384/P-521 or RSA-SHA2 signatures"
+    );
+    Ok([
+        format!("KexAlgorithms={groups}"),
+        format!("HostKeyAlgorithms={keys}"),
+        format!("PubkeyAcceptedAlgorithms={keys}"),
+        format!("HostbasedAcceptedAlgorithms={keys}"),
+        format!("CASignatureAlgorithms={authority_signatures}"),
+        "RequiredRSASize=3072".to_string(),
+        "MACs=hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512,hmac-sha2-256".to_string(),
+    ]
+    .into_iter()
+    .flat_map(|option| ["-o".to_string(), option])
+    .collect())
+}
 
-    if !output.status.success() {
-        log::debug!("ssh -G failed for {destination}, skipping ControlMaster reuse");
-        return None;
+#[cfg(test)]
+mod crypto_policy_tests {
+    use super::ssh_algorithm_policy;
+
+    #[test]
+    fn rejects_classical_only_runtime() {
+        assert!(
+            ssh_algorithm_policy(
+                "curve25519-sha256\ndiffie-hellman-group14-sha256",
+                "rsa-sha2-512"
+            )
+            .is_err()
+        );
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let control_path = stdout.lines().find_map(|line| {
-        let path = line.strip_prefix("controlpath ")?.trim();
-        if path == "none" || path.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(path))
-        }
-    })?;
+    #[test]
+    fn intersects_capabilities_without_weak_signature_or_kex_fallbacks() -> anyhow::Result<()> {
+        let policy = ssh_algorithm_policy(
+            "curve25519-sha256\nmlkem768x25519-sha256\nsntrup761x25519-sha512@openssh.com",
+            "ssh-ed25519\necdsa-sha2-nistp256\nssh-rsa\nrsa-sha2-512\necdsa-sha2-nistp384",
+        )?;
+        assert!(policy.contains(
+            &"KexAlgorithms=mlkem768x25519-sha256,sntrup761x25519-sha512@openssh.com".to_string()
+        ));
+        assert!(policy.contains(&"HostKeyAlgorithms=ecdsa-sha2-nistp384,rsa-sha2-512".to_string()));
+        assert!(policy.contains(&"RequiredRSASize=3072".to_string()));
+        assert!(
+            !policy
+                .iter()
+                .any(|option| option.contains("curve25519-sha256")
+                    || option.contains("nistp256")
+                    || option.contains("ssh-ed25519"))
+        );
+        Ok(())
+    }
+}
 
-    // Verify the master is actually alive by sending a control command.
-    let check = match util::command::new_command("ssh")
-        .args(additional_args)
-        .args(["-O", "check"])
-        .arg("-o")
-        .arg(format!("ControlPath={}", control_path.display()))
-        .arg(destination)
+async fn ssh_crypto_policy() -> Result<Vec<String>> {
+    async fn query(kind: &str) -> Result<String> {
+        let output = util::command::new_command("ssh")
+            .args(["-Q", kind])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .context("failed to query OpenSSH cryptographic capabilities")?;
+        anyhow::ensure!(
+            output.status.success(),
+            "OpenSSH capability query failed: {kind}"
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    }
+    let policy = ssh_algorithm_policy(&query("kex").await?, &query("key-sig").await?)?;
+    let output = util::command::new_command("ssh")
+        .args(["-F", "none", "-G"])
+        .args(&policy)
+        .arg("zed-policy.invalid")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
         .output()
         .await
-    {
-        Ok(output) => output,
-        Err(e) => {
-            log::debug!("failed to run ssh -O check: {e}");
-            return None;
-        }
-    };
-
-    if check.status.success() {
-        log::info!(
-            "reusing existing SSH ControlMaster at {}",
-            control_path.display()
-        );
-        Some(control_path)
-    } else {
-        log::debug!(
-            "ControlMaster socket at {} is not alive, creating new connection",
-            control_path.display()
-        );
-        None
-    }
+        .context("failed to validate OpenSSH cryptographic policy")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "OpenSSH must support the hybrid KEX/signature policy and RequiredRSASize: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(policy)
 }
 
 impl SshRemoteConnection {
     pub(crate) async fn new(
-        connection_options: SshConnectionOptions,
+        mut connection_options: SshConnectionOptions,
         delegate: Arc<dyn RemoteClientDelegate>,
         cx: &mut AsyncApp,
     ) -> Result<Self> {
         use askpass::AskPassResult;
 
+        let mut policy = ssh_crypto_policy().await?;
+        policy.extend(connection_options.args.take().unwrap_or_default());
+        connection_options.args = Some(policy);
         let destination = connection_options.ssh_destination();
 
         let temp_dir = tempfile::Builder::new()
             .prefix("zed-ssh-session")
             .tempdir()?;
 
-        // On non-Windows, check if the user already has an active ControlMaster
-        // session for this host. If so, reuse it instead of prompting for auth.
+        // External masters cannot attest their negotiated key exchange or signature policy.
         #[cfg(not(windows))]
-        let reused_socket =
-            find_existing_control_master(&destination, &connection_options.additional_args()).await;
-
-        #[cfg(not(windows))]
-        let (socket, master_process_option) = if let Some(reused_path) = reused_socket {
-            delegate.set_status(Some("Connecting (reusing session)"), cx);
-            log::info!("reusing existing ControlMaster, skipping authentication");
-            let socket = SshSocket::new(connection_options, reused_path).await?;
-            (socket, None)
-        } else {
+        let (socket, master_process_option) = {
             let askpass_delegate = askpass::AskPassDelegate::new(cx, {
                 let delegate = delegate.clone();
                 move |prompt, tx, cx| delegate.ask_password(prompt, tx, cx)
@@ -1337,8 +1374,10 @@ impl SshSocket {
             let separator = shell_kind.sequential_commands_separator();
             format!("cd{separator} {to_run}")
         };
-        self.ssh_options(&mut command, true)
-            .arg(self.connection_options.ssh_destination());
+        self.ssh_options(&mut command, true);
+        #[cfg(not(windows))]
+        command.arg("-S").arg(&self.socket_path);
+        command.arg(self.connection_options.ssh_destination());
         if !allow_pseudo_tty {
             command.arg("-T");
         }
@@ -1376,6 +1415,10 @@ impl SshSocket {
             self.connection_options.additional_args_for_scp()
         };
 
+        #[cfg(not(windows))]
+        command
+            .arg("-o")
+            .arg(format!("ControlPath={}", self.socket_path.display()));
         let cmd = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1387,8 +1430,7 @@ impl SshSocket {
         }
         #[cfg(not(windows))]
         {
-            cmd.args(["-o", "ControlMaster=no", "-o"])
-                .arg(format!("ControlPath={}", self.socket_path.display()));
+            cmd.args(["-o", "ControlMaster=no"]);
         }
         cmd
     }
@@ -1401,12 +1443,16 @@ impl SshSocket {
         let arguments = self.connection_options.additional_args();
         #[cfg(not(windows))]
         let arguments = {
-            let mut args = arguments;
+            let mut args = vec![
+                "-o".to_string(),
+                format!("ControlPath={}", self.socket_path.display()),
+            ];
+            args.extend(arguments);
             args.extend(vec![
                 "-o".to_string(),
                 "ControlMaster=no".to_string(),
-                "-o".to_string(),
-                format!("ControlPath={}", self.socket_path.display()),
+                "-S".to_string(),
+                self.socket_path.display().to_string(),
             ]);
             args
         };

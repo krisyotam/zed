@@ -3,7 +3,7 @@ use gpui::{App, AppContext as _, Entity, Task, Window};
 use http_client::{AsyncBody, HttpClient, Request};
 use jupyter_protocol::{ExecutionState, JupyterKernelspec, JupyterMessage, KernelInfoReply};
 
-use async_tungstenite::tokio::connect_async;
+use async_tungstenite::tokio::connect_async_with_tls_connector;
 use async_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue};
 
 use futures::StreamExt;
@@ -25,12 +25,53 @@ pub struct RemoteKernelSpecification {
     pub kernelspec: JupyterKernelspec,
 }
 
+fn validate_remote_server_url(base_url: &str) -> Result<()> {
+    let url = http_client::Url::parse(base_url)?;
+    let loopback = url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+    });
+    anyhow::ensure!(
+        url.scheme() == "https" || (url.scheme() == "http" && loopback),
+        "Remote Jupyter servers require HTTPS; HTTP is supported only on loopback"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod transport_policy_tests {
+    use super::validate_remote_server_url;
+
+    #[test]
+    fn requires_https_except_deliberate_loopback_http() {
+        for url in [
+            "https://jupyter.invalid",
+            "http://localhost:8888",
+            "http://127.0.0.1:8888",
+            "http://[::1]:8888",
+        ] {
+            assert!(validate_remote_server_url(url).is_ok());
+        }
+        for url in [
+            "http://jupyter.invalid",
+            "http://localhost.attacker.invalid",
+            "ftp://localhost",
+        ] {
+            assert!(validate_remote_server_url(url).is_err());
+        }
+    }
+}
+
 pub async fn launch_remote_kernel(
     remote_server: &RemoteServer,
     http_client: Arc<dyn HttpClient>,
     kernel_name: &str,
     _path: &str,
 ) -> Result<String> {
+    validate_remote_server_url(&remote_server.base_url)?;
     //
     let kernel_launch_request = KernelLaunchRequest {
         name: kernel_name.to_string(),
@@ -67,6 +108,7 @@ pub async fn list_remote_kernelspecs(
     remote_server: RemoteServer,
     http_client: Arc<dyn HttpClient>,
 ) -> Result<Vec<RemoteKernelSpecification>> {
+    validate_remote_server_url(&remote_server.base_url)?;
     let url = remote_server.api_url("/kernelspecs");
 
     let request = Request::builder()
@@ -169,7 +211,9 @@ impl RemoteRunningKernel {
                 ))?,
             );
 
-            let response = connect_async(req).await;
+            let connector =
+                tokio_rustls::TlsConnector::from(Arc::new(http_client_tls::tls_config()));
+            let response = connect_async_with_tls_connector(req, Some(connector)).await;
 
             let (ws_stream, _response) = response?;
 

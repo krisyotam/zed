@@ -3669,6 +3669,7 @@ impl GitBinary {
             command.env("GIT_INDEX_FILE", index_file_path);
         }
         command.envs(&self.envs);
+        command.env("GIT_SSL_VERSION", "tlsv1.3");
         command
     }
 }

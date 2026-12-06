@@ -20,6 +20,7 @@ test-support = []
 anyhow.workspace = true
 async-trait.workspace = true
 jsonwebtoken = { workspace = true, features = ["aws_lc_rs"] }
+http_client_tls.workspace = true
 log.workspace = true
 prost.workspace = true
 prost-types.workspace = true
